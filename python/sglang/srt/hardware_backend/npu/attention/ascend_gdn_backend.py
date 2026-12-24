@@ -349,7 +349,8 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             if cu_seqlens is not None
             else None
         )
-        h = k.new_empty(
+        # Chunk states share the recurrent state dtype, independently of the BF16 keys.
+        h = initial_state.new_empty(
             len(chunk_indices), v.shape[-2], v.shape[-1], k.shape[-1]
         )  # [NT, NH, DV, Dk]
 
