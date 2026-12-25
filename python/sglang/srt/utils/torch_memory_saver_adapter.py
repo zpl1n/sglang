@@ -2,7 +2,9 @@ import logging
 from abc import ABC
 from contextlib import contextmanager
 
-from sglang.srt.utils.device import get_device_module, is_xpu
+from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.environ import envs
+from sglang.srt.utils.device import get_device_module, is_npu, is_xpu
 
 try:
     import torch_memory_saver
@@ -91,6 +93,16 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
         return torch_memory_saver.configure_subprocess()
 
     def region(self, tag: str, enable_cpu_backup: bool = False):
+        if (
+            tag == GPU_MEMORY_TYPE_KV_CACHE
+            and envs.SGLANG_NPU_KEEP_KV_RESIDENT.get()
+            and is_npu()
+        ):
+            # MemFabric SDMA can hold an NPU mapping after deregistration.
+            # Exclude KV at allocation time: small tensors in a shared saver
+            # pool can otherwise occupy a segment tagged as weights. The
+            # scheduler still drains, deregisters, flushes and re-registers KV.
+            return self._noop_context()
         return _memory_saver.region(tag=tag, enable_cpu_backup=enable_cpu_backup)
 
     def cuda_graph(self, **kwargs):
