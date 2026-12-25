@@ -84,6 +84,23 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         self.assertTrue(out.safe_to_restore)
         s.teardown_disaggregation.assert_not_called()
 
+    def test_npu_eager_decode_stays_eager_on_flip(self):
+        s = self._scheduler(DisaggregationMode.PREFILL)
+        s.tp_worker.get_decode_cuda_graph_bs.return_value = []
+        with (
+            patch.object(role_switch, "get_device", return_value=SimpleNamespace(device="npu")),
+            patch.object(role_switch, "get_exec") as execution,
+        ):
+            execution.return_value.graph.cuda_graph_config.decode.backend = (
+                role_switch.Backend.DISABLED
+            )
+            for prepare in (True, False):
+                out = _switch_role(s, "decode", prepare_only=prepare)
+                self.assertTrue(out.success, out.message)
+                self.assertEqual(s.init_disaggregation.call_count, int(not prepare))
+        s.tp_worker.ensure_decode_cuda_graphs.assert_not_called()
+        self.assertEqual(s.disaggregation_mode, DisaggregationMode.DECODE)
+
     def test_rejected_when_decode_graph_headroom_is_missing(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s.tp_worker.get_decode_cuda_graph_bs.return_value = []

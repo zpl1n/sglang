@@ -18,7 +18,8 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     assert_empty,
 )
-from sglang.srt.runtime_context import get_context, get_device, get_disagg
+from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.runtime_context import get_context, get_device, get_disagg, get_exec
 from sglang.srt.utils import get_available_gpu_memory
 
 if TYPE_CHECKING:
@@ -90,10 +91,14 @@ def handle_pd_role_switch(
         )
 
     required_graph_gb = recv_req.decode_cuda_graph_memory_gb
-    # Same condition ensure_decode_cuda_graphs skips on, so the check cannot be
-    # bypassed while the capture still runs.
+    # Eager NPU serving must remain eager across flips. Do not force graph
+    # capture or demand a graph budget when decode graphs are disabled.
+    enable_graphs = new_role == "decode" and not (
+        get_device().device == "npu"
+        and get_exec().graph.cuda_graph_config.decode.backend == Backend.DISABLED
+    )
     will_capture_graphs = (
-        new_role == "decode" and not scheduler.tp_worker.get_decode_cuda_graph_bs()
+        enable_graphs and not scheduler.tp_worker.get_decode_cuda_graph_bs()
     )
     if will_capture_graphs and required_graph_gb is None:
         return _fail(
@@ -157,7 +162,7 @@ def handle_pd_role_switch(
                 f"role switch failed; instance unhealthy, restart required: {e}"
             )
 
-        if new_role == "decode":
+        if enable_graphs:
             # Best-effort deferred capture; a failure only degrades to eager.
             try:
                 scheduler.tp_worker.ensure_decode_cuda_graphs(
