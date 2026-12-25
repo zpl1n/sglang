@@ -1546,6 +1546,8 @@ class Envs:
     # Use FIAS V2 for DSpark MLA target verify and MHA draft paths. Graph
     # replay requires torch_npu's V2 handler to update actual_seq_kvlen.
     SGLANG_NPU_USE_FIAS_V2_BSND = EnvBool(False)
+    # A3 images without the GBSA vendor kernels can reuse masked FIA in eager mode.
+    SGLANG_NPU_QSA_EAGER_FIA = EnvBool(False)
     # BF16 wo_a: use F.linear for single-local-group decode (Flash TP8),
     # retaining the original weight layout. Opt-in for A/B.
     SGLANG_OPT_NPU_BF16_WO_A_GEMM = EnvBool(False)

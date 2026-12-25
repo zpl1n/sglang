@@ -28,6 +28,22 @@ register_npu_ci(est_time=60, suite="extra-b-test-1-npu-a3")
 pytestmark = pytest.mark.skipif(not is_npu(), reason="NPU is required")
 
 
+def test_eager_fia_uses_each_rows_pages_and_visible_length(monkeypatch):
+    from sglang.srt.hardware_backend.npu.attention import qsa
+
+    monkeypatch.setattr(qsa.envs.SGLANG_NPU_QSA_EAGER_FIA, "get", lambda: True)
+    visible = torch.tensor([9, 0, 17], device="npu", dtype=torch.int32)
+    pages = torch.tensor([[2, 3], [0, 0], [7, 4]], device="npu", dtype=torch.int32)
+    metadata = qsa.NPUQSAAttentionMetadata(16, visible)
+    metadata.prepare_per_query(None, pages, None, None)
+    assert metadata.per_query_gbsa_metadata is None
+    assert [length for _, _, length, _ in metadata.prefill] == [9, 1, 17]
+    for i, (rows, table, _, gbsa) in enumerate(metadata.prefill):
+        assert rows == slice(i, i + 1)
+        assert torch.equal(table, pages[rows])
+        assert gbsa is None
+
+
 @pytest.fixture
 def runtime_context():
     publish(ServerArgs(model_path="dummy", speculative_num_draft_tokens=4), role="test")

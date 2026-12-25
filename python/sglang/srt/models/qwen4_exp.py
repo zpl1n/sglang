@@ -1793,6 +1793,11 @@ def _fused_kv_fp4_supported(x: torch.Tensor, head_dim: int) -> bool:
 
 def _kv_fp4_round_trip(x: torch.Tensor, head_dim: int) -> torch.Tensor:
     if not _fused_kv_fp4_supported(x, head_dim):
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+            # Atlas A2/A3 lack the native E4M3 cast used by the scale round trip.
+            return fake_quant_compressed_kv(x, emulate_e4m3=is_npu_arch22())
         return fake_quant_compressed_kv(x)
     from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
         rope_tail_fake_quant_fp4,

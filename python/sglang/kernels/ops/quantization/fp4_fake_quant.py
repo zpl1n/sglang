@@ -47,7 +47,19 @@ def fake_quant_fp4(x: torch.Tensor, block_size: int = FP4_BLOCK_SIZE) -> torch.T
     return deq.flatten(-2).to(x.dtype)
 
 
-def fake_quant_compressed_kv(x: torch.Tensor) -> torch.Tensor:
+def _round_e4m3_scale(scale: torch.Tensor) -> torch.Tensor:
+    """Round a clamped, positive FP32 scale to E4M3FN without a float8 cast."""
+    # Three fraction bits give a spacing of 2**(exponent - 3). The smallest
+    # normal exponent is -6, so subnormals use the same 2**-9 spacing.
+    exponent = scale.contiguous().view(torch.int32) & 0x7F800000
+    step_bits = (exponent - (3 << 23)).clamp_min((127 - 9) << 23)
+    step = step_bits.view(torch.float32)
+    return torch.round(scale / step) * step
+
+
+def fake_quant_compressed_kv(
+    x: torch.Tensor, *, emulate_e4m3: bool = False
+) -> torch.Tensor:
     """FP4 round-trip with one E4M3FN scale per 16 compressed-KV elements.
 
     Round amax / 6 to E4M3 with ties to even, clamping the scale to its
@@ -56,7 +68,11 @@ def fake_quant_compressed_kv(x: torch.Tensor) -> torch.Tensor:
     blocks = x.float().unflatten(-1, (-1, 16))
     amax = blocks.abs().amax(dim=-1, keepdim=True)
     scale = (amax * (1.0 / FP4_MAX)).clamp(min=2**-9, max=FP8_MAX)
-    scale = scale.to(torch.float8_e4m3fn).float()
+    scale = (
+        _round_e4m3_scale(scale)
+        if emulate_e4m3
+        else scale.to(torch.float8_e4m3fn).float()
+    )
     scaled = (blocks / scale).clamp(-FP4_MAX, FP4_MAX)
     deq = round_fp4(scaled) * scale
     return deq.flatten(-2).to(x.dtype)

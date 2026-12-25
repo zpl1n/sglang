@@ -15,6 +15,7 @@ from sgl_kernel_npu.operators.indexer import (
 )
 from sgl_kernel_npu.operators.norm import can_use_qsa_rmsnorm_mrope, qsa_rmsnorm_mrope
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.qsa.metadata import compressed_decode_view
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
@@ -418,6 +419,8 @@ def build_indexer_and_attention_metadata(
     # In both layouts, visible now holds one KV length per query.
     npu_qsa = NPUQSAIndexerMetadata(indexer_metadata.is_cuda_graph, mode, spec_info)
     npu_attention = NPUQSAAttentionMetadata(page_size, visible)
+    if npu_attention.eager_fia and indexer_metadata.is_cuda_graph:
+        raise ValueError("SGLANG_NPU_QSA_EAGER_FIA requires eager execution")
     if use_per_request_prefill:
         sizes = batch.extend_seq_lens_cpu
         cu_q_cpu = list(accumulate(sizes, initial=0))
@@ -578,6 +581,7 @@ class NPUQSAAttentionMetadata:
     def __init__(self, page_size, visible):
         self.page_size = page_size
         self.visible = visible
+        self.eager_fia = envs.SGLANG_NPU_QSA_EAGER_FIA.get()
         self.per_query_gbsa_metadata = None
         self.prefill = []
 
@@ -590,7 +594,7 @@ class NPUQSAAttentionMetadata:
             live, lambda i: lengths_cpu[i] - sizes[i] >= _GBSA_PREFILL_MIN_PREFIX_TOKENS
         ):
             req_rows_cpu = list(req_rows_cpu)
-            if long_prefix:
+            if long_prefix and not self.eager_fia:
                 query_rows = slice(
                     cu_q_cpu[req_rows_cpu[0]], cu_q_cpu[req_rows_cpu[-1] + 1]
                 )
@@ -623,7 +627,14 @@ class NPUQSAAttentionMetadata:
                     )
 
     def prepare_per_query(self, cu_q, pages, heads, profile):
-        """Give GBSA one page table row per query, including every verify token."""
+        """Use each query's own page table, including every verify token."""
+        if self.eager_fia:
+            # FIA takes a host KV length. Read lengths once per batch, then reuse
+            # the same masked attention and partial-tail handling as prefill.
+            for i, length in enumerate(self.visible.tolist()):
+                row = slice(i, i + 1)
+                self.prefill.append((row, pages[row], max(1, length), None))
+            return
         self.per_query_gbsa_metadata = GBSAMetadata(
             pages,
             cu_q,
