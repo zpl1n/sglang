@@ -741,6 +741,8 @@ class SchedulerWeightUpdaterManager:
             paths=paths,
             version=params["version"],
             verify_reference=params.get("verify_reference", False),
+            reference_path=params.get("reference_path"),
+            require_changed=params.get("require_changed", False),
         )
 
     def save_sharded_model(self, params):

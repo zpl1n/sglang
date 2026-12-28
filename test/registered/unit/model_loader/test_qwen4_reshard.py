@@ -117,6 +117,113 @@ class TestReshard(unittest.TestCase):
         with self.assertRaises(ValueError):
             reshard_parameter("model.norm.weight", shards, 4, CFG)
 
+    @torch.no_grad()
+    def test_trained_snapshot_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, reference, stale, wrong, missing = [
+                Path(tmp) / label
+                for label in ("source", "reference", "stale", "wrong", "missing")
+            ]
+            for path in (source, reference, stale, wrong, missing):
+                path.mkdir()
+
+            def export(model, tp, rank, path, version="step-7", **kwargs):
+                qwen4_tp_snapshot(
+                    model,
+                    tp,
+                    rank,
+                    action="export",
+                    paths=[path],
+                    version=version,
+                    **kwargs,
+                )
+
+            def restore(model, path=None, **kwargs):
+                qwen4_tp_snapshot(
+                    model,
+                    2,
+                    0,
+                    action="restore",
+                    paths=[source],
+                    version="step-7",
+                    reference_path=path,
+                    **kwargs,
+                )
+
+            for rank in range(4):
+                model = TinyModel(4, rank)
+                model.model.qkv_proj.weight.add_(2)
+                export(model, 4, rank, source)
+            target = TinyModel(2, 0)
+            expected = TinyModel(2, 0)
+            expected.model.qkv_proj.weight.add_(2)
+            export(expected, 2, 0, reference)
+            export(expected, 2, 0, stale, version="step-6")
+            export(target, 2, 0, wrong)
+            del expected.model.norm
+            export(expected, 2, 0, missing)
+
+            with self.assertRaisesRegex(ValueError, "verify_reference"):
+                restore(target, reference)
+            for path, message in (
+                (wrong, "reference mismatch"),
+                (stale, "version"),
+                (missing, "inventory"),
+            ):
+                with self.assertRaisesRegex(ValueError, message):
+                    restore(target, path, verify_reference=True, require_changed=True)
+                self.assertTrue(same_bits(target.model.qkv_proj.weight, qkv(2, 0)))
+            restore(target, reference, verify_reference=True, require_changed=True)
+            self.assertTrue(same_bits(target.model.qkv_proj.weight, qkv(2, 0) + 2))
+            with self.assertRaisesRegex(ValueError, "no text projection changed"):
+                restore(target, reference, verify_reference=True, require_changed=True)
+            restore(TinyModel(2, 0), require_changed=True)
+            for kwargs in ({"reference_path": reference}, {"require_changed": True}):
+                with self.assertRaisesRegex(ValueError, "restore-only"):
+                    export(target, 2, 0, source, **kwargs)
+
+    @torch.no_grad()
+    def test_changes_must_be_local_text_weights(self):
+        def model_for(tp, rank):
+            model = TinyModel(tp, rank)
+            model.visual = nn.Module()
+            model.visual.attn = nn.Module()
+            model.visual.attn.qkv_proj = nn.Module()
+            model.visual.attn.qkv_proj.weight = nn.Parameter(sample(12 // tp, 4))
+            return model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for rank in range(4):
+                model = model_for(4, rank)
+                model.model.norm.weight.add_(1)
+                model.visual.attn.qkv_proj.weight.add_(8)
+                if rank == 2:
+                    model.model.qkv_proj.weight[0, 0] += 1
+                qwen4_tp_snapshot(
+                    model, 4, rank, action="export", paths=[tmp], version="v"
+                )
+            target = model_for(2, 0)
+            with self.assertRaisesRegex(ValueError, "no text projection changed"):
+                qwen4_tp_snapshot(
+                    target,
+                    2,
+                    0,
+                    action="restore",
+                    paths=[tmp],
+                    version="v",
+                    require_changed=True,
+                )
+            self.assertTrue(same_bits(target.model.norm.weight, sample(4)))
+            qwen4_tp_snapshot(
+                model_for(2, 1),
+                2,
+                1,
+                action="restore",
+                paths=[tmp],
+                version="v",
+                require_changed=True,
+            )
+
     def test_snapshot_rebuild_and_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:
             paths = [Path(tmp) / label for label in ("source", "a", "b", "stale")]
