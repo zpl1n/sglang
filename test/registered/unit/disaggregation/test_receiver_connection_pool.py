@@ -105,6 +105,72 @@ def _fetching_receiver(connection_pool):
 
 
 class TestReceiverConnectionPool(CustomTestCase):
+    def test_switchable_receiver_revalidates_prefill_route(self):
+        key = "prefill:8998_0_0_0"
+        other_key = "other:8998_0_0_0"
+        initial = {
+            "rank_ip": "10.0.0.1",
+            "rank_port": 2001,
+            "pp_rank": 0,
+            "rank_generation": "first",
+        }
+        for port, generation, changed in (
+            (2001, "first", False),
+            (2002, "first", True),
+            (2001, "second", True),
+        ):
+            with self.subTest(port=port, generation=generation):
+                other = [{"rank_ip": "10.0.0.2", "rank_port": 2002}]
+                pool = {other_key: other}
+                first = _fetching_receiver(pool)
+                first.kv_mgr.server_args = SimpleNamespace(enable_pd_role_switch=True)
+                first._get_bootstrap_info_from_server = Mock(return_value=dict(initial))
+                first._setup_bootstrap_infos()
+                previous = pool[key]
+
+                receiver = _fetching_receiver(pool)
+                receiver.kv_mgr.server_args = first.kv_mgr.server_args
+                fresh = dict(initial, rank_port=port, rank_generation=generation)
+                receiver._get_bootstrap_info_from_server = Mock(return_value=fresh)
+                receiver._register_kv_args = Mock(return_value=True)
+                with patch.object(
+                    CommonKVReceiver, "disconnect_endpoint"
+                ) as disconnect:
+                    receiver._setup_bootstrap_infos()
+
+                receiver._get_bootstrap_info_from_server.assert_called_once_with(
+                    0, 0, 0, 0
+                )
+                if changed:
+                    receiver._register_kv_args.assert_called_once_with()
+                    disconnect.assert_called_once_with("tcp://10.0.0.1:2001")
+                    self.assertIsNot(pool[key], previous)
+                    first.invalidate_cached_bootstrap_infos()
+                else:
+                    receiver._register_kv_args.assert_not_called()
+                    disconnect.assert_not_called()
+                    self.assertIs(pool[key], previous)
+                self.assertIs(pool[key], receiver._connection_pool_entries[key])
+                self.assertEqual(receiver.bootstrap_infos, [fresh])
+                self.assertIs(pool[other_key], other)
+
+    def test_unversioned_route_is_cached_only_for_static_receivers(self):
+        for switchable in (False, True):
+            with self.subTest(switchable=switchable):
+                pool = {}
+                for request in range(3):
+                    receiver = _fetching_receiver(pool)
+                    if switchable:
+                        receiver.kv_mgr.server_args = SimpleNamespace(
+                            enable_pd_role_switch=True
+                        )
+                    receiver._register_kv_args = Mock(return_value=True)
+                    receiver._setup_bootstrap_infos()
+                    expected = int(switchable or request == 0)
+                    self.assertEqual(receiver.fetch_count, expected)
+                    self.assertEqual(receiver._register_kv_args.call_count, expected)
+                    self.assertEqual(receiver.bootstrap_infos[0]["rank_port"], 2001)
+
     def test_next_receiver_refetches_after_invalidation(self):
         stale = [{"rank_ip": "10.0.0.1", "rank_port": 1001}]
         connection_pool = {"prefill:8998_0_0_0": stale}

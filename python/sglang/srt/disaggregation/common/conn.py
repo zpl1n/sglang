@@ -6,6 +6,7 @@ import dataclasses
 import logging
 import threading
 import time
+import uuid
 from collections import OrderedDict, defaultdict
 from contextlib import nullcontext
 from typing import (
@@ -251,6 +252,7 @@ class PrefillServerInfo:
 class PrefillRankInfo:
     rank_ip: str
     rank_port: int
+    rank_generation: Optional[str] = None
 
     def __post_init__(self):
         self.rank_ip = str(self.rank_ip)
@@ -2478,6 +2480,10 @@ class CommonKVManager(BaseKVManager):
             "prefill_http_port": get_serving().port,
         }
 
+        # A rebuilt manager has an empty peer table even if ZMQ reuses its port.
+        if getattr(getattr(self, "server_args", None), "enable_pd_role_switch", False):
+            payload["rank_generation"] = uuid.uuid4().hex
+
         payload["header_vers"], payload["transport_vers"] = encode_route_versions(
             self.supported_versions
         )
@@ -3706,7 +3712,18 @@ class CommonKVReceiver(BaseKVReceiver):
             with self.kv_mgr.connection_lock:
                 cached_bootstrap_infos = self.kv_mgr.connection_pool.get(bootstrap_key)
 
-            if cached_bootstrap_infos is None:
+            # A fixed decode rank receives no local teardown when the remote
+            # prefill slot changes roles. Its bootstrap URL stays the same.
+            switchable = getattr(
+                getattr(self.kv_mgr, "server_args", None),
+                "enable_pd_role_switch",
+                False,
+            )
+            if (
+                cached_bootstrap_infos is None
+                or switchable
+                or any(info.get("rank_generation") for info in cached_bootstrap_infos)
+            ):
                 bootstrap_infos = []
                 cp_tp_ranks = [target_cp_rank] if cp_paired_tp else self.target_tp_ranks
                 for target_tp_rank in cp_tp_ranks:
@@ -3750,6 +3767,19 @@ class CommonKVReceiver(BaseKVReceiver):
                             self.invalidate_cached_bootstrap_infos()
                             return
 
+                if cached_bootstrap_infos is not None:
+                    if cached_bootstrap_infos == bootstrap_infos and all(
+                        info.get("rank_generation") for info in bootstrap_infos
+                    ):
+                        self._connection_pool_entries[bootstrap_key] = (
+                            cached_bootstrap_infos
+                        )
+                        all_bootstrap_infos.extend(cached_bootstrap_infos)
+                        continue
+                    self._retire_bootstrap_route(
+                        bootstrap_key, cached_bootstrap_infos, bootstrap_infos
+                    )
+
                 self.bootstrap_infos = bootstrap_infos
                 self._connection_pool_entries[bootstrap_key] = self.bootstrap_infos
 
@@ -3776,6 +3806,19 @@ class CommonKVReceiver(BaseKVReceiver):
             all_bootstrap_infos.extend(self.bootstrap_infos)
 
         self.bootstrap_infos = all_bootstrap_infos
+
+    def _retire_bootstrap_route(self, key, previous, fresh):
+        # Drop only the observed generation. Never flush unrelated live peers.
+        with self.kv_mgr.connection_lock:
+            if self.kv_mgr.connection_pool.get(key) is not previous:
+                return
+            del self.kv_mgr.connection_pool[key]
+        if previous != fresh:
+            logger.info("PD route changed, refreshing cached prefill registration")
+        for info in previous:
+            if info not in fresh:
+                endpoint = NetworkAddress(info["rank_ip"], int(info["rank_port"]))
+                self.disconnect_endpoint(endpoint.to_tcp())
 
     def invalidate_cached_bootstrap_infos(self) -> None:
         with self.kv_mgr.connection_lock:
@@ -4386,6 +4429,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             tp_group_table[pp_rank] = PrefillRankInfo(
                 rank_ip=rank_ip,
                 rank_port=rank_port,
+                rank_generation=data.get("rank_generation"),
             )
 
         if self.enable_cp_tp_group_sharing:
@@ -4505,6 +4549,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             )
 
         payload = dataclasses.asdict(bootstrap_info)
+        if payload.get("rank_generation") is None:
+            payload.pop("rank_generation", None)
         if self.watermark_policy is not None:
             payload["watermark_policy"] = self.watermark_policy
         return web.json_response(payload, status=200)
