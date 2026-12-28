@@ -8,11 +8,13 @@ Kept out of scheduler.py to avoid growing it further.
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 from sglang.srt.disaggregation import switch_profile as pd_profile
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mooncake import registration_reuse
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
 from sglang.srt.managers.scheduler_components.request_list import (
     PD_KINDS,
@@ -74,67 +76,93 @@ def handle_pd_role_switch(
             safe_to_restore=safe_to_restore,
         )
 
-    rejection = _reject_reason(scheduler, new_role)
-    if rejection is not None:
-        return _fail(*rejection)
-    if new_role == old_role:
-        return PdRoleSwitchReqOutput(
-            success=True,
-            message="already in target role",
-            old_role=old_role,
-            new_role=new_role,
-        )
-    if not scheduler.is_fully_idle():
-        return _fail(
-            "instance is not idle; drain all requests before switching",
-            safe_to_restore=True,
-        )
-    # is_fully_idle skips them so a weight update can flush during a retract
-    # pause, but the teardown would drop them unanswered.
-    if scheduler.request_lists().get(ListKind.PD_HELD):
-        return _fail(
-            "a retract pause holds requests; resume generation and drain them "
-            "before switching",
-            safe_to_restore=True,
-        )
-
-    required_graph_gb = recv_req.decode_cuda_graph_memory_gb
     # Eager NPU serving must remain eager across flips. Do not force graph
     # capture or demand a graph budget when decode graphs are disabled.
     enable_graphs = new_role == "decode" and not (
         get_device().device == "npu"
         and get_exec().graph.cuda_graph_config.decode.backend == Backend.DISABLED
     )
-    will_capture_graphs = (
-        enable_graphs and not scheduler.tp_worker.get_decode_cuda_graph_bs()
-    )
-    if will_capture_graphs and required_graph_gb is None:
-        return _fail(
-            "decode_cuda_graph_memory_gb is required before capturing decode graphs",
-            safe_to_restore=True,
+    reuse = getattr(scheduler, "_pd_reuse_enabled", False) is True
+
+    def _preflight():
+        if reuse:
+            updater = getattr(scheduler, "weight_updater", None)
+            if (
+                getattr(updater, "offload_tags", None)
+                or getattr(updater, "_session", None) is not None
+                or getattr(scheduler, "_pd_registration_handoff", None) is not None
+            ):
+                return _fail(
+                    "registration unavailable during a memory or weight update"
+                )
+        rejection = _reject_reason(scheduler, new_role)
+        if rejection is not None:
+            return _fail(*rejection)
+        if new_role == old_role:
+            return PdRoleSwitchReqOutput(
+                success=True,
+                message="already in target role",
+                old_role=old_role,
+                new_role=new_role,
+            )
+        if not scheduler.is_fully_idle():
+            return _fail(
+                "instance is not idle; drain all requests before switching",
+                safe_to_restore=True,
+            )
+        # is_fully_idle skips them so a weight update can flush during a retract
+        # pause, but the teardown would drop them unanswered.
+        if scheduler.request_lists().get(ListKind.PD_HELD):
+            return _fail(
+                "a retract pause holds requests; resume generation and drain them before switching",
+                safe_to_restore=True,
+            )
+
+        required_graph_gb = recv_req.decode_cuda_graph_memory_gb
+        will_capture_graphs = (
+            enable_graphs and not scheduler.tp_worker.get_decode_cuda_graph_bs()
         )
-    if will_capture_graphs and required_graph_gb is not None:
-        if required_graph_gb < 0:
+        if will_capture_graphs and required_graph_gb is None:
             return _fail(
-                "decode_cuda_graph_memory_gb must be non-negative",
+                "decode_cuda_graph_memory_gb is required before capturing decode graphs",
                 safe_to_restore=True,
             )
+        if will_capture_graphs and required_graph_gb is not None:
+            if required_graph_gb < 0:
+                return _fail(
+                    "decode_cuda_graph_memory_gb must be non-negative",
+                    safe_to_restore=True,
+                )
+            try:
+                available_graph_gb = get_available_gpu_memory(
+                    scheduler.device, get_device().gpu_id
+                )
+            except Exception as e:
+                return _fail(
+                    f"failed to check decode CUDA graph headroom: {e}",
+                    safe_to_restore=True,
+                )
+            if available_graph_gb < required_graph_gb:
+                return _fail(
+                    "insufficient decode CUDA graph headroom: "
+                    f"required={required_graph_gb:.3f} GB, "
+                    f"available={available_graph_gb:.3f} GB",
+                    safe_to_restore=True,
+                )
+        return None
+
+    if reuse:
         try:
-            available_graph_gb = get_available_gpu_memory(
-                scheduler.device, get_device().gpu_id
-            )
-        except Exception as e:
-            return _fail(
-                f"failed to check decode CUDA graph headroom: {e}",
-                safe_to_restore=True,
-            )
-        if available_graph_gb < required_graph_gb:
-            return _fail(
-                "insufficient decode CUDA graph headroom: "
-                f"required={required_graph_gb:.3f} GB, "
-                f"available={available_graph_gb:.3f} GB",
-                safe_to_restore=True,
-            )
+            result = _preflight()
+        except Exception as error:
+            result = _fail(f"preflight failed: {error}")
+        rejected = registration_reuse.preflight_vote(result)
+        if rejected:
+            return _fail(rejected)
+    else:
+        result = _preflight()
+    if result is not None:
+        return result
 
     if recv_req.prepare_only:
         # The tokenizer checks every DP worker before allowing any teardown.
@@ -153,19 +181,27 @@ def handle_pd_role_switch(
         # new role not up) and isn't safe to serve, so mark it unhealthy. There
         # is no in-place rollback.
         try:
-            with pd_profile.timed("teardown_disaggregation"):
-                teardown_disaggregation(scheduler)
-            with pd_profile.timed("gc_controller.on_cache_reset"):
-                scheduler.gc_controller.on_cache_reset()
-            with pd_profile.timed("context.override"):
-                get_context().override("role_switch.flip", disaggregation_mode=new_role)
-            with pd_profile.timed("Scheduler.init_disaggregation"):
-                scheduler.init_disaggregation()
+            handoff = (
+                registration_reuse.registration_handoff(scheduler)
+                if reuse
+                else nullcontext()
+            )
+            with handoff as pending:
+                with pending.drain() if pending is not None else nullcontext():
+                    with pd_profile.timed("teardown_disaggregation"):
+                        teardown_disaggregation(scheduler)
+                with pd_profile.timed("gc_controller.on_cache_reset"):
+                    scheduler.gc_controller.on_cache_reset()
+                with pd_profile.timed("context.override"):
+                    get_context().override(
+                        "role_switch.flip", disaggregation_mode=new_role
+                    )
+                with pd_profile.timed("Scheduler.init_disaggregation"):
+                    scheduler.init_disaggregation()
         except Exception as e:
             scheduler._pd_role_switch_unhealthy = True
             logger.critical(
-                "PD role switch (%s -> %s) failed during teardown/rebuild; "
-                "instance unhealthy: %s",
+                "PD role switch (%s -> %s) failed during teardown/rebuild; instance unhealthy: %s",
                 old_role,
                 new_role,
                 e,
@@ -244,8 +280,7 @@ def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, b
             getattr(km, "enable_staging", False),
             True,
             lambda: (
-                "staging buffer (SGLANG_DISAGG_STAGING_BUFFER) is not "
-                "supported with runtime role switch"
+                "staging buffer (SGLANG_DISAGG_STAGING_BUFFER) is not supported with runtime role switch"
             ),
         ),
     )
@@ -270,20 +305,31 @@ def teardown_disaggregation(scheduler: Scheduler) -> None:
     """Release the current role's disaggregation structures (queues, metadata
     buffers, KV transfer manager) so the other role can be rebuilt."""
     assert_empty(scheduler.request_lists(), PD_KINDS)
+    pending = (
+        getattr(scheduler, "_pd_registration_handoff", None)
+        if getattr(scheduler, "_pd_reuse_enabled", False) is True
+        else None
+    )
     mode = scheduler.disaggregation_mode
     if mode == DisaggregationMode.PREFILL:
         q = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
         if q is not None:
             km = getattr(q, "kv_manager", None)
             if km is not None:
-                km.teardown()
+                if pending is not None:
+                    pending.detach(km)
+                else:
+                    km.teardown()
             scheduler.disagg_prefill_bootstrap_queue = None
     elif mode == DisaggregationMode.DECODE:
         q = getattr(scheduler, "disagg_decode_prealloc_queue", None)
         if q is not None:
             km = getattr(q, "kv_manager", None)
             if km is not None:
-                km.teardown()
+                if pending is not None:
+                    pending.detach(km)
+                else:
+                    km.teardown()
             scheduler.disagg_decode_prealloc_queue = None
         scheduler.disagg_decode_transfer_queue = None
         # clear socket ctx in CommonKVReceiver

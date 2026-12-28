@@ -85,6 +85,7 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
     TransferInfo,
 )
+from sglang.srt.disaggregation.mooncake.registration_reuse import defer_registration
 from sglang.srt.disaggregation.mooncake.tp_up_gather import (
     StateSendFailure,
     is_cuda_fatal,
@@ -290,6 +291,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # Room cleanup drops per-request errors. A failed write may still access
+    # the registered pages, so never hand them off after a transport failure.
+    _unsafe_handoff = False
+    _handoff_timeout_s = 3.0
 
     @pd_profile.timed("MooncakeKVManager.__init__")
     def __init__(
@@ -491,6 +496,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     @pd_profile.timed("MooncakeKVManager.register_buffer_to_engine")
     def register_buffer_to_engine(self):
+        if defer_registration(self):
+            return
         self.transport.register_all(self._kv_args_registrations())
 
     def deregister_buffer_to_engine(self):
@@ -500,14 +507,75 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             with self.connection_lock:
                 self.connection_pool.clear()
 
+    def record_failure(self, bootstrap_room: int, failure_reason: str):
+        self._unsafe_handoff = True
+        super().record_failure(bootstrap_room, failure_reason)
+
+    def _drain_for_handoff(self) -> None:
+        # The control and transfer threads have stopped submitting work. A
+        # per-layer future can outlive its worker on a failed batch. Wait for
+        # all of them, including rebootstrap HTTP tasks, with a bounded wait.
+        executors = list(getattr(self, "executors", ()))
+        recompute = getattr(self, "_prefill_recompute_executor", None)
+        if recompute is not None:
+            executors.append(recompute)
+        if executors:
+            done = concurrent.futures.Future()
+
+            def drain():
+                try:
+                    for executor in executors:
+                        executor.shutdown(wait=True)
+                except Exception as exc:
+                    done.set_exception(exc)
+                else:
+                    done.set_result(None)
+
+            with pd_profile.timed("ThreadPoolExecutor.shutdown"):
+                threading.Thread(target=drain, daemon=True).start()
+                try:
+                    done.result(timeout=self._handoff_timeout_s)
+                except concurrent.futures.TimeoutError as exc:
+                    raise RuntimeError("Mooncake executor drain timed out") from exc
+
+        # All background mutations have stopped. On decode, normal clear()
+        # follows the final prefill acknowledgement. A failed/aborted room can
+        # have been cleared while remote writes were still running.
+        if self._unsafe_handoff or self.transport.transfer_failed:
+            raise RuntimeError("Mooncake cannot prove failed transfers have drained")
+        if (
+            self.request_status
+            or self._staging_outstanding
+            or self._send_records
+            or self._deferred_ack_targets
+            or self._deferred_ack_poisoned_rooms
+            or getattr(self, "_deferred_abort_ack_tracker", None)
+            or getattr(self, "transfer_infos", None)
+        ):
+            raise RuntimeError("Mooncake still has outstanding PD rooms")
+
     @pd_profile.timed("MooncakeKVManager.teardown")
-    def teardown(self) -> None:
+    def teardown(
+        self, *, preserve_registration: bool = False
+    ) -> Optional[MooncakeTransport]:
         """Stop worker threads and release transport resources so this
         KVManager can be discarded during a P<->D role switch.
 
         The KV cache pool memory is owned by the scheduler and is NOT freed
-        here; only mooncake-side registrations / sockets are released.
+        here. During handoff, return the registered transport only after
+        draining all work. On errors retain ownership and fail the switch.
         """
+        if preserve_registration:
+            if self._stopped or self.transport is None:
+                raise RuntimeError("Mooncake manager was already stopped")
+            if (
+                self.enable_staging
+                or self._staging_keys
+                or self._draft_head_packer is not None
+            ):
+                raise RuntimeError("Temporary Mooncake registrations cannot be reused")
+            if any(not thread.is_alive() for thread in self._worker_threads):
+                raise RuntimeError("Mooncake worker exited before handoff")
         self._stopped = True
         pd_profile.observe_engine(getattr(self, "engine", None), teardown=True)
 
@@ -528,33 +596,47 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             try:
                 queue.put(None)
             except Exception:
+                if preserve_registration:
+                    raise
                 logger.exception(
                     "Failed to signal mooncake transfer worker on teardown"
                 )
 
-        # Shutdown thread pool executors (PREFILL role).
-        for executor in getattr(self, "executors", []):
-            try:
-                with pd_profile.timed("ThreadPoolExecutor.shutdown"):
-                    executor.shutdown(wait=False, cancel_futures=True)
-            except TypeError:
-                # Python < 3.9 does not support cancel_futures
-                with pd_profile.timed("ThreadPoolExecutor.shutdown"):
-                    executor.shutdown(wait=False)
-            except Exception:
-                logger.exception("Failed to shutdown executor on teardown")
-        self.executors = []
+        # For handoff, join producers before draining their executors below.
+        if not preserve_registration:
+            for executor in getattr(self, "executors", []):
+                try:
+                    with pd_profile.timed("ThreadPoolExecutor.shutdown"):
+                        executor.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    # Python < 3.9 does not support cancel_futures
+                    with pd_profile.timed("ThreadPoolExecutor.shutdown"):
+                        executor.shutdown(wait=False)
+                except Exception:
+                    logger.exception("Failed to shutdown executor on teardown")
 
         # Join workers before touching their sockets: ZMQ sockets aren't
         # thread-safe, so don't close server_socket while a worker may poll it.
         workers_alive = False
+        if preserve_registration:
+            deadline = time.monotonic() + self._handoff_timeout_s
         for t in self._worker_threads:
             with pd_profile.timed("Thread.join"):
-                t.join(timeout=3.0)
+                timeout = (
+                    max(0.0, deadline - time.monotonic())
+                    if preserve_registration
+                    else 3.0
+                )
+                t.join(timeout=timeout)
             alive = t.is_alive()
             workers_alive |= alive
             if alive:
                 pd_profile.count("join_timeouts")
+        if preserve_registration:
+            if workers_alive:
+                raise RuntimeError("Mooncake worker drain timed out")
+            self._drain_for_handoff()
+        self.executors = []
         self._worker_threads = []
 
         # Drop the queues so their buffered tasks/senders are released too.
@@ -567,12 +649,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     try:
                         sock.close(linger=0)
                     except Exception:
-                        pass
+                        if preserve_registration:
+                            raise
                 for monitor in self._monitor_cache.values():
                     try:
                         monitor.close()
                     except Exception:
-                        pass
+                        if preserve_registration:
+                            raise
                 self._socket_cache.clear()
                 self._monitor_cache.clear()
 
@@ -580,6 +664,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             with pd_profile.timed("server_socket.close"):
                 self.server_socket.close(linger=0)
         except Exception:
+            if preserve_registration:
+                raise
             logger.exception("Failed to close mooncake server_socket during teardown")
 
         # destroy() force-closes every socket in the context; plain term()
@@ -588,6 +674,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             with pd_profile.timed("zmq.Context.destroy"):
                 self._zmq_ctx.destroy(linger=0)
         except Exception:
+            if preserve_registration:
+                raise
             logger.exception("Failed to destroy mooncake zmq context during teardown")
 
         try:
@@ -597,16 +685,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 with pd_profile.timed("tp_up_scratch.close"):
                     self._tp_up_scratch.close()
         except Exception:
+            if preserve_registration:
+                raise
             logger.exception("Failed to release TP-up gather scratch on teardown")
-        # Deregister memory from the transfer engine, staging buffers included.
-        try:
-            self.transport.close()
-        except Exception:
-            logger.exception("Failed to deregister buffers during teardown")
+        if not preserve_registration:
+            # Deregister memory from the transfer engine, staging buffers included.
+            try:
+                self.transport.close()
+            except Exception:
+                logger.exception("Failed to deregister buffers during teardown")
         if hasattr(self, "connection_pool"):
             with self.connection_lock:
                 self.connection_pool.clear()
 
+        if preserve_registration and hasattr(self, "session_pool"):
+            # The old decode heartbeat thread is joined. Do not retain its
+            # keep-alive connections until the discarded manager is collected.
+            with self.session_pool_lock:
+                for session in self.session_pool.values():
+                    session.close()
+                self.session_pool.clear()
         if isinstance(self.request_status, PPConsensusStore):
             self.request_status.close()
 
@@ -614,6 +712,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             "MooncakeKVManager torn down (was role=%s)",
             self.disaggregation_mode.value,
         )
+        if preserve_registration:
+            transport, self.transport = self.transport, None
+            return transport
+        return None
 
     # ------------------------------------------------------------------
     # Staging buffer methods (all delegate to staging_handler.py)
@@ -3543,6 +3645,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         still running (freeBatchID refuses a busy batch and the handle is
         dropped), so a failed send may still be writing decode's pages; decode
         falls back to its release timeout instead."""
+        self._unsafe_handoff = True
         if self.enable_deferred_decode_kv_release:
             self.poison_deferred_ack_room(room)
 
@@ -4635,7 +4738,12 @@ class MooncakeKVSender(CommonKVSender):
 
 
 class MooncakeKVReceiver(CommonKVReceiver):
-    pass
+    def _clear(self) -> None:
+        owned = self._owns_bootstrap_room
+        super()._clear()
+        if owned and self.conclude_state != KVPoll.Success:
+            # A peer rank can report failure without a local record_failure.
+            self.kv_mgr._unsafe_handoff = True
 
 
 class MooncakeKVBootstrapServer(CommonKVBootstrapServer):

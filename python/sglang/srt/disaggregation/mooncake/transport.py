@@ -53,6 +53,9 @@ class MooncakeTransport(Transport):
     def __init__(self, *, engine):
         # Shared with HiCache, the encoder and elastic EP: close() never destroys it.
         self._engine = engine
+        self.strict_registration = False
+        self.registration_lease = None
+        self.transfer_failed = False
         # (ptr, length) each key is registered with. Keys sharing a region share
         # one engine registration: double registration fails in the engine.
         self._registrations: Dict[BufferKey, Tuple[int, int]] = {}
@@ -60,6 +63,9 @@ class MooncakeTransport(Transport):
     @property
     def session_id(self) -> str:
         return self._engine.get_session_id()
+
+    def registered_regions(self):
+        return dict(self._registrations)
 
     def register(self, key: BufferKey, ptr: int, length: int, device: int) -> None:
         self.register_all(
@@ -89,24 +95,34 @@ class MooncakeTransport(Transport):
             if region not in registered_regions:
                 registered_regions.add(region)
                 new_regions.append(region)
-            self._registrations[r.key] = region
         if new_regions:
             ptrs, lens = zip(*new_regions)
             with pd_profile.timed("engine.batch_register"):
-                self._engine.batch_register(list(ptrs), list(lens))
+                if self.strict_registration:
+                    self._engine.batch_register_strict(list(ptrs), list(lens))
+                else:
+                    self._engine.batch_register(list(ptrs), list(lens))
             pd_profile.record_regions("register", new_regions)
+        for r in registrations:
+            if r.length:
+                self._registrations[r.key] = (r.ptr, r.length)
 
     @pd_profile.timed("MooncakeTransport.deregister")
     def deregister(self, keys: Sequence[BufferKey]) -> None:
         """Unregister `keys`, preserving regions still held by other keys."""
-        released_regions = {
-            self._registrations.pop(key) for key in keys if key in self._registrations
-        }
-        unused_regions = released_regions - set(self._registrations.values())
+        remaining = self._registrations.copy()
+        for key in keys:
+            remaining.pop(key, None)
+        unused_regions = set(self._registrations.values()) - set(remaining.values())
         if unused_regions:
             with pd_profile.timed("engine.batch_deregister"):
                 rc = self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
             pd_profile.record_regions("deregister", unused_regions, rc)
+            if self.strict_registration and rc != 0:
+                raise RuntimeError(f"Mooncake deregistration failed (ret={rc})")
+        if len(remaining) != len(self._registrations):
+            self.registration_lease = None
+        self._registrations = remaining
 
     def import_registration(
         self, *, session_id: str, bases: Dict[BufferKey, int]
@@ -137,16 +153,21 @@ class MooncakeTransport(Transport):
         ]
         dst_addrs = [np.uint64(remote.bases[c.dst]) + c.ranges[:, 1] for c in copies]
         lengths = [c.ranges[:, 2] for c in copies]
-        ret = self._engine.batch_transfer_sync(
-            remote.session_id,
-            np.concatenate(src_addrs).tolist(),
-            np.concatenate(dst_addrs).tolist(),
-            np.concatenate(lengths).tolist(),
-            # Decode waits on every PD write, so all of them ride the foreground lane.
-            TransferIntent.FOREGROUND,
-        )
+        try:
+            ret = self._engine.batch_transfer_sync(
+                remote.session_id,
+                np.concatenate(src_addrs).tolist(),
+                np.concatenate(dst_addrs).tolist(),
+                np.concatenate(lengths).tolist(),
+                # Decode waits on every PD write, so all of them ride the foreground lane.
+                TransferIntent.FOREGROUND,
+            )
+        except Exception:
+            self.transfer_failed = True
+            raise
         if ret == 0:
             return [MooncakeHandle(Result(Status.DONE))]
+        self.transfer_failed = True
         # A timeout can return -1 while the batch still accesses memory.
         return [
             MooncakeHandle(

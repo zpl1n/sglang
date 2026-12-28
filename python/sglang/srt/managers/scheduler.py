@@ -625,6 +625,7 @@ class Scheduler(
     _copy_done_events: Optional[tuple] = None
     _copy_done_idx: int = 0
     _d2h_pinned_ring: Optional[PinnedSmallD2HRing] = None
+    _pd_reuse_enabled: bool = False
 
     def __init__(
         self,
@@ -879,6 +880,8 @@ class Scheduler(
         self.maybe_wire_uniboost_gamma_ada()
 
         # Init PD disaggregation; its queues take the request retirer.
+        self._pd_reuse_enabled = self._can_reuse_pd_registrations()
+        self._pd_resident_metadata: Optional[MetadataBuffers] = None
         self.init_disaggregation()
 
         # Init Ngram Embedding
@@ -1937,6 +1940,61 @@ class Scheduler(
     def disaggregation_mode(self) -> DisaggregationMode:
         return current_disaggregation_mode()
 
+    def _can_reuse_pd_registrations(self) -> bool:
+        return (
+            os.getenv("SGLANG_PD_MOONCAKE_REUSE") == "1"
+            and get_disagg().enable_pd_role_switch
+            and get_disagg().disaggregation_transfer_backend == "mooncake"
+            and self.disaggregation_mode != DisaggregationMode.NULL
+            and get_device().device == "npu"
+            and self.tp_size == 2
+            and get_parallel().pp_size == 1
+            and get_parallel().dp_size == 1
+            and not self.enable_hisparse
+            and self.spec_algorithm.is_none()
+            and self.draft_worker is None
+            and not envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+            and getattr(self.model_config.hf_config, "model_type", None)
+            in ("qwen4_moe", "qwen4_exp", "qwen4")
+        )
+
+    def _init_disaggregation_metadata(self, **layout) -> None:
+        if self.disaggregation_mode == DisaggregationMode.DECODE:
+            multiplier = 8 if is_minimax_sparse(self.model_config.hf_config) else 2
+            rows = self.req_to_token_pool.size * multiplier
+        else:
+            rows = self.max_running_requests * 2
+
+        # Keep each role's admission limit, even when the physical AUX storage
+        # has more rows. Never carry the old role's free list across a switch.
+        self.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(rows)
+        if not self._pd_reuse_enabled:
+            self.disagg_metadata_buffers = MetadataBuffers(rows, **layout)
+            return
+
+        capacity = 2 * max(self.req_to_token_pool.size, self.max_running_requests)
+        buffers = self._pd_resident_metadata
+        if buffers is None:
+            buffers = MetadataBuffers(capacity, **layout)
+            self._pd_resident_metadata = buffers
+            self._pd_metadata_layout = layout
+        else:
+            if (
+                buffers.output_ids.shape[0] != capacity
+                or self._pd_metadata_layout != layout
+            ):
+                raise RuntimeError(
+                    "Resident PD metadata layout changed during role switch"
+                )
+            # The old manager has drained all reads and writes before rebuild.
+            buffers.reset_for_role_switch()
+        # The next manager can expose these addresses to remote writers as
+        # soon as it starts. Finish initialization on the owning device first.
+        if buffers.on_device:
+            device = buffers.output_ids.device
+            torch.get_device_module(device).synchronize(device)
+        self.disagg_metadata_buffers = buffers
+
     def init_disaggregation(self):
         self.mm_receiver = None
         self.disagg_prefill_bootstrap_queue = None
@@ -2004,18 +2062,11 @@ class Scheduler(
             self.model_config.hf_config
         )
 
-        if (
-            self.disaggregation_mode == DisaggregationMode.DECODE
-        ):  # *8 headroom for MiniMax-M3; *2 for other models.
-            buffer_multiplier = (
-                8 if is_minimax_sparse(self.model_config.hf_config) else 2
-            )
-            buffer_size = (self.req_to_token_pool.size) * buffer_multiplier
-            self.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(
-                buffer_size
-            )
-            self.disagg_metadata_buffers = MetadataBuffers(
-                buffer_size,
+        if self.disaggregation_mode in (
+            DisaggregationMode.PREFILL,
+            DisaggregationMode.DECODE,
+        ):
+            self._init_disaggregation_metadata(
                 hidden_size=disagg_hidden_size,
                 hidden_states_dtype=disagg_hidden_states_dtype,
                 max_sampling_mask_tokens=self.server_args.sampling_mask_max_tokens,
@@ -2025,6 +2076,7 @@ class Scheduler(
                 kv_checksum_enabled=get_disagg().disaggregation_enable_kv_checksum,
             )
 
+        if self.disaggregation_mode == DisaggregationMode.DECODE:
             # The decode requests polling kv cache
             self.disagg_decode_transfer_queue = DecodeTransferQueue(
                 req_to_metadata_buffer_idx_allocator=self.req_to_metadata_buffer_idx_allocator,
@@ -2056,22 +2108,6 @@ class Scheduler(
             )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
-            # *2 for the headroom.
-            buffer_size = self.max_running_requests * 2
-            self.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(
-                buffer_size
-            )
-            self.disagg_metadata_buffers = MetadataBuffers(
-                buffer_size,
-                hidden_size=disagg_hidden_size,
-                hidden_states_dtype=disagg_hidden_states_dtype,
-                max_sampling_mask_tokens=self.server_args.sampling_mask_max_tokens,
-                custom_mem_pool=self.token_to_kv_pool_allocator.get_kvcache().maybe_get_custom_mem_pool(),
-                max_top_logprobs_num=get_disagg().disaggregation_max_top_logprobs_num,
-                output_dsa_topk_indices_dim=output_dsa_topk_indices_dim,
-                kv_checksum_enabled=get_disagg().disaggregation_enable_kv_checksum,
-            )
-
             self.disagg_prefill_bootstrap_queue = PrefillBootstrapQueue(
                 token_to_kv_pool=self.token_to_kv_pool_allocator.get_kvcache(),
                 draft_token_to_kv_pool=draft_token_to_kv_pool,

@@ -198,6 +198,12 @@ class MooncakeTransferEngine(KVTransferEngine):
                 "see the Mooncake log above for the cause"
             )
 
+    def batch_register_strict(self, ptrs: List[int], lengths: List[int]) -> None:
+        """An overlap cannot establish ownership of a reusable registration."""
+        rc = self.engine.batch_register_memory(ptrs, lengths)
+        if rc != 0:
+            raise RuntimeError(f"Mooncake batch registration failed (ret={rc})")
+
     def try_register(self, ptr: int, length: int) -> bool:
         """Register one region; False if it overlaps a registered one, so the
         caller can retry with another allocation. Any other failure raises."""

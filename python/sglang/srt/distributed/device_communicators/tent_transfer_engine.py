@@ -264,13 +264,17 @@ class TentTransferEngine(KVTransferEngine):
             ) from exc
         self._registered.update(zip(ptrs, lengths))
 
+    batch_register_strict = batch_register
+
     def batch_deregister(self, ptrs: List[int]) -> int:
-        lengths = [self._registered.pop(ptr, 0) for ptr in ptrs]
+        lengths = [self._registered.get(ptr, 0) for ptr in ptrs]
         try:
             self.engine.unregister_local_memory_batch(list(ptrs), lengths)
         except self._tent.TentException as exc:
             logger.debug("TENT batch memory deregistration failed: %s", exc)
             return -1
+        for ptr in ptrs:
+            self._registered.pop(ptr, None)
         return 0
 
     def batch_transfer_sync(

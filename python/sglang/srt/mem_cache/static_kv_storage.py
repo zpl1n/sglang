@@ -928,16 +928,34 @@ class StaticKVStorage:
             )
         )
 
+    def _read_state_entries(self) -> _StaticStateEntries:
+        state = self._allocator.state
+        return _static_state_entries(
+            self._allocator.get_kvcache(),
+            draft_token_to_kv_pool=self._draft_token_to_kv_pool,
+            total_kv_layers=self._num_hidden_layers,
+            state_pool=None if state is None else state.pool,
+        )
+
     def _states(self) -> _StaticStateEntries:
         if self._state_entries is None:
-            state = self._allocator.state
-            self._state_entries = _static_state_entries(
-                self._allocator.get_kvcache(),
-                draft_token_to_kv_pool=self._draft_token_to_kv_pool,
-                total_kv_layers=self._num_hidden_layers,
-                state_pool=None if state is None else state.pool,
-            )
+            self._state_entries = self._read_state_entries()
         return self._state_entries
+
+    def validate_pd_registration(self) -> None:
+        """Re-read live PD buffers without replacing the cached registration."""
+        # regions() and wire_entries() are cached. Comparing those with KVArgs
+        # alone would miss buffers replaced within the same static pool.
+        cached = self._state_entries
+        if self._owner_region is None or cached is None:
+            raise RuntimeError("Missing static PD registration metadata")
+        if _static_owner_region(self._allocator.get_kvcache()) != self._owner_region:
+            raise RuntimeError("Static PD KV region changed")
+        live = self._read_state_entries()
+        # Only compare wire descriptors and region values. The lazy view
+        # callbacks and owner object are not part of the wire layout.
+        if live.wire_entries != cached.wire_entries or live.regions != cached.regions:
+            raise RuntimeError("Static PD state registration changed")
 
 
 class _StaticStateEntries(msgspec.Struct, frozen=True, kw_only=True):

@@ -1000,7 +1000,8 @@ class MetadataBuffers:
         if self.kv_checksum is not None:
             self.kv_checksum[idx] = 0
 
-    def get_buf_infos(self):
+    def get_buf_tensors(self) -> List[torch.Tensor]:
+        """AUX tensors in registration order, with optional fields omitted."""
         bufs = [
             self.output_ids,
             self.cached_tokens,
@@ -1032,6 +1033,19 @@ class MetadataBuffers:
             self.output_customized_info is not None, self.enable_sampling_mask
         )
         assert bufs[hidden_states_index] is self.output_hidden_states
+        return bufs
+
+    @pd_profile.timed("MetadataBuffers.reset_for_role_switch")
+    def reset_for_role_switch(self) -> None:
+        """Restore every row to its initial state without replacing any storage."""
+        for buf in self.get_buf_tensors():
+            if buf is self.output_dsa_topk_indices:
+                buf.fill_(-1)
+            else:
+                buf.zero_()
+
+    def get_buf_infos(self):
+        bufs = self.get_buf_tensors()
         ptrs = [buf.data_ptr() for buf in bufs]
         data_lens = [buf.nbytes for buf in bufs]
         item_lens = [buf[0].nbytes for buf in bufs]
