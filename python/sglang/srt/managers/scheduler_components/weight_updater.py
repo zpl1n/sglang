@@ -76,6 +76,10 @@ from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
+from sglang.srt.weight_sync.npu_ipc_diagnostics import (
+    keep_npu_ipc_tensors,
+    probe_npu_tp,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -376,13 +380,14 @@ class SchedulerWeightUpdaterManager:
                     named_tensors, device=self.tp_worker.model_runner.device
                 )
             success, message = True, "Success"
-            for _, runner in runners:
-                success, message = runner.weight_updater.update_weights_from_tensor(
-                    named_tensors=named_tensors,
-                    load_format=recv_req.load_format,
-                )
-                if not success:
-                    break
+            with keep_npu_ipc_tensors(named_tensors):
+                for _, runner in runners:
+                    success, message = runner.weight_updater.update_weights_from_tensor(
+                        named_tensors=named_tensors,
+                        load_format=recv_req.load_format,
+                    )
+                    if not success:
+                        break
             # Dropped before the flush, so torch_empty_cache can return their blocks.
             del named_tensors
             if success:
@@ -471,6 +476,7 @@ class SchedulerWeightUpdaterManager:
         group_errors = [
             e for e in control_request_all_gather_object(error) if e is not None
         ]
+        probe_npu_tp("end_weight_update")
         return EndWeightUpdateReqOutput(
             success=not group_errors,
             message=" | ".join(dict.fromkeys(group_errors)) or "Success",
@@ -578,6 +584,7 @@ class SchedulerWeightUpdaterManager:
 
         # Only tags not yet released; each is recorded once its own release succeeds.
         tags = set(tags) - self.offload_tags
+        probe_npu_tp("before_release")
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             if scheduler is not None:
@@ -616,6 +623,7 @@ class SchedulerWeightUpdaterManager:
         # The verdict leaves on return; every peer that received the request must have released by then.
         control_request_barrier()
 
+        probe_npu_tp("after_release")
         return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
@@ -641,6 +649,7 @@ class SchedulerWeightUpdaterManager:
             )
             del self.stashed_model_static_state
             self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
+            probe_npu_tp("after_weights_resume")
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
@@ -650,6 +659,7 @@ class SchedulerWeightUpdaterManager:
                 with torch.inference_mode():
                     for _, runner in self._select_runners():
                         runner.req_to_token_pool.req_to_token[0].zero_()
+            probe_npu_tp("before_kv_register")
             scheduler = self.scheduler
             if scheduler is not None:
                 if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
@@ -661,6 +671,7 @@ class SchedulerWeightUpdaterManager:
                     if queue is not None:
                         queue.resume_memory_occupation()
             self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+            probe_npu_tp("after_kv_register")
 
         return ResumeMemoryOccupationReqOutput()
 
