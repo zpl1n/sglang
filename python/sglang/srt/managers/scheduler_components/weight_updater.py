@@ -83,7 +83,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # The SchedulerWeightUpdaterManager methods Engine.collective_rpc may call.
-RPC_METHODS = ("save_remote_model", "save_sharded_model")
+RPC_METHODS = ("save_remote_model", "save_sharded_model", "qwen4_tp_snapshot")
 
 
 def _merge_checksum_payloads(role_payloads: List[Tuple[str, Dict]]) -> Dict:
@@ -706,6 +706,42 @@ class SchedulerWeightUpdaterManager:
                 "draft_url must be provided when draft model is enabled"
             )
             self.draft_worker.model_runner.weight_exporter.save_remote_model(draft_url)
+
+    def qwen4_tp_snapshot(self, params):
+        """Engine-only offline snapshot transfer. Never resize a live TP group."""
+        from sglang.srt.weight_sync.qwen4_snapshot import qwen4_tp_snapshot
+
+        parallel = get_parallel()
+        runner = self.tp_worker.model_runner
+        model = runner.model
+        if (
+            type(model).__name__ != "Qwen4ExpForConditionalGeneration"
+            or runner.dtype != torch.bfloat16
+            or model.quant_config is not None
+            or parallel.attn_dcp_size != 1
+            or parallel.pp_size != 1
+            or parallel.attn_tp_size != parallel.tp_size
+            or parallel.moe_tp_size != parallel.tp_size
+            or self.draft_worker is not None
+        ):
+            raise ValueError("Expected standalone BF16 Qwen4 with pure tensor parallelism")
+        if self._session is not None or self.offload_tags or not self.is_fully_idle():
+            raise RuntimeError("Require idle engines with resident weights")
+        if params["action"] == "restore" and not self.flush_cache():
+            raise RuntimeError("Cannot invalidate caches before TP restore")
+        # RpcReqInput only accepts scalar keyword arguments.
+        paths = [params["path"]]
+        if params.get("replica_path") is not None:
+            paths.append(params["replica_path"])
+        qwen4_tp_snapshot(
+            model,
+            parallel.tp_size,
+            parallel.tp_rank,
+            action=params["action"],
+            paths=paths,
+            version=params["version"],
+            verify_reference=params.get("verify_reference", False),
+        )
 
     def save_sharded_model(self, params):
         if _is_later_dp_replica():

@@ -1,0 +1,184 @@
+"""CPU-only checks of runtime TP shards, including independent target layouts."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+from torch import nn
+
+from sglang.srt.weight_sync.qwen4_reshard import reshard_parameter, same_bits
+from sglang.srt.weight_sync.qwen4_snapshot import qwen4_tp_snapshot
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+CFG = dict(
+    head_dim=2,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    linear_num_key_heads=4,
+    linear_key_head_dim=1,
+    linear_num_value_heads=8,
+    linear_value_head_dim=1,
+    moe_intermediate_size=8,
+    hidden_size=4,
+)
+
+
+def sample(*shape):
+    return (
+        torch.arange(torch.Size(shape).numel(), dtype=torch.float32)
+        .reshape(shape)
+        .bfloat16()
+    )
+
+
+def qkv(tp, rank):
+    return torch.cat(
+        [
+            sample(16, 4).chunk(tp)[rank],
+            (sample(4, 4) + 100).chunk(2)[rank * 2 // tp],
+            (sample(4, 4) + 200).chunk(2)[rank * 2 // tp],
+        ]
+    )
+
+
+class TinyModel(nn.Module):
+    def __init__(self, tp, rank):
+        super().__init__()
+        self.config = SimpleNamespace(**CFG)
+        self.use_data_parallel = False
+        self.model = nn.Module()
+        self.model.norm = nn.Module()
+        self.model.norm.weight = nn.Parameter(sample(4))
+        self.model.qkv_proj = nn.Module()
+        self.model.qkv_proj.weight = nn.Parameter(qkv(tp, rank))
+        self.register_buffer("gemma_weight", torch.zeros(4))
+        self.conv_weights = sample(3, 4)
+        self._conv_weights_t = torch.zeros(4, 3)
+
+    def refresh_gemma_weight(self):
+        self.gemma_weight.copy_(self.model.norm.weight + 1)
+
+
+class TestReshard(unittest.TestCase):
+    def test_qkv_and_kv_replicas(self):
+        shards = [qkv(4, r) for r in range(4)]
+        name = "model.layers.3.qkv_proj.weight"
+        converted = reshard_parameter(name, shards, 2, CFG)
+        for rank in range(2):
+            self.assertTrue(same_bits(converted[rank], qkv(2, rank)))
+        for rank, restored in enumerate(reshard_parameter(name, converted, 4, CFG)):
+            self.assertTrue(same_bits(restored, shards[rank]))
+        shards[3][-1, 0] += 1
+        with self.assertRaisesRegex(ValueError, "KV replica"):
+            reshard_parameter(name, shards, 2, CFG)
+
+    def test_packed_and_row_parallel(self):
+        cases = [
+            ("linear_attn.in_proj_qkvz.weight", sample(24, 4), 0, [4, 4, 8, 8]),
+            ("linear_attn.in_proj_ba.weight", sample(16, 2), 0, [8, 8]),
+            ("linear_attn.conv1d.weight", sample(16, 1, 4), 0, [4, 4, 8]),
+            ("linear_attn.out_proj.weight", sample(4, 8), 1, [8]),
+            ("mlp.experts.w13_weight", sample(3, 16, 4), 1, [8, 8]),
+            ("mlp.experts.w2_weight", sample(3, 4, 8), 2, [8]),
+            ("mlp.shared_expert.gate_up_proj.weight", sample(16, 4), 0, [8, 8]),
+            ("ple.ple_embedding.ngram_embedding.weight", sample(32, 8), 0, [32]),
+        ]
+        for suffix, full, axis, widths in cases:
+            name = "model.layers.0." + suffix
+            pieces = full.split(widths, axis)
+
+            def expected(tp, rank):
+                return torch.cat([p.chunk(tp, axis)[rank] for p in pieces], axis)
+
+            with self.subTest(name=name):
+                for src, dst in ((4, 2), (2, 4)):
+                    shards = [expected(src, r) for r in range(src)]
+                    for r, result in enumerate(
+                        reshard_parameter(name, shards, dst, CFG)
+                    ):
+                        self.assertTrue(same_bits(result, expected(dst, r)))
+
+    def test_refuse_ambiguous_or_inconsistent_shards(self):
+        shards = [sample(4) for _ in range(4)]
+        shards[1][0] = -0.0
+        with self.assertRaisesRegex(ValueError, "replicated"):
+            reshard_parameter("model.norm.weight", shards, 2, CFG)
+        for name in (
+            "unknown.weight",
+            "model.qkv_proj.weight",
+            "model.mlp.experts.w2_weight",
+        ):
+            with self.assertRaises(ValueError):
+                reshard_parameter(name, shards, 2, CFG)
+        with self.assertRaises(ValueError):
+            reshard_parameter("model.norm.weight", shards, 4, CFG)
+
+    def test_snapshot_rebuild_and_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / label for label in ("source", "a", "b", "stale")]
+            for path in paths:
+                path.mkdir()
+            source, a, b, stale = paths
+
+            def transfer(model, tp, rank, action, paths, **kwargs):
+                qwen4_tp_snapshot(
+                    model,
+                    tp,
+                    rank,
+                    action=action,
+                    paths=paths,
+                    version="step-7",
+                    **kwargs,
+                )
+
+            for r in range(4):
+                transfer(TinyModel(4, r), 4, r, "export", [source])
+            for destination in (a, b):
+                for r in range(2):
+                    model = TinyModel(2, r)
+                    weight = model.model.qkv_proj.weight
+                    ptr = weight.data_ptr()
+                    with torch.no_grad():
+                        weight.zero_()
+                    with self.assertRaisesRegex(ValueError, "reference mismatch"):
+                        transfer(
+                            model, 2, r, "restore", [source], verify_reference=True
+                        )
+                    transfer(model, 2, r, "restore", [source])
+                    self.assertEqual(weight.data_ptr(), ptr)
+                    self.assertTrue(same_bits(weight, qkv(2, r)))
+                    self.assertTrue(torch.equal(model.gemma_weight, sample(4) + 1))
+                    self.assertTrue(
+                        torch.equal(model._conv_weights_t, model.conv_weights.T)
+                    )
+                    transfer(model, 2, r, "export", [destination])
+            for r in range(4):
+                transfer(
+                    TinyModel(4, r), 4, r, "restore", [a, b], verify_reference=True
+                )
+            for r in range(2):
+                model = TinyModel(2, r)
+                with torch.no_grad():
+                    model.model.qkv_proj.weight[0, 0] += 5
+                transfer(model, 2, r, "export", [stale])
+            with self.assertRaisesRegex(ValueError, "replicas differ"):
+                transfer(TinyModel(4, 0), 4, 0, "restore", [a, stale])
+            with self.assertRaisesRegex(ValueError, "version"):
+                qwen4_tp_snapshot(
+                    TinyModel(2, 0),
+                    2,
+                    0,
+                    action="restore",
+                    paths=[source],
+                    version="step-8",
+                )
+            with self.assertRaisesRegex(ValueError, "distinct"):
+                transfer(TinyModel(4, 0), 4, 0, "restore", [a, a])
+
+
+if __name__ == "__main__":
+    unittest.main()
