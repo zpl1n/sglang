@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
+from sglang.srt.disaggregation import switch_profile as pd_profile
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
@@ -19,7 +20,13 @@ from sglang.srt.managers.scheduler_components.request_list import (
     assert_empty,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.runtime_context import get_context, get_device, get_disagg, get_exec
+from sglang.srt.runtime_context import (
+    get_context,
+    get_device,
+    get_disagg,
+    get_exec,
+    get_parallel,
+)
 from sglang.srt.utils import get_available_gpu_memory
 
 if TYPE_CHECKING:
@@ -46,6 +53,7 @@ def run_event_loop_supervisor(
             )
 
 
+@pd_profile.profile_switch(lambda: get_parallel().tp_rank)
 def handle_pd_role_switch(
     scheduler: Scheduler, recv_req: PdRoleSwitchReqInput
 ) -> PdRoleSwitchReqOutput:
@@ -145,10 +153,14 @@ def handle_pd_role_switch(
         # new role not up) and isn't safe to serve, so mark it unhealthy. There
         # is no in-place rollback.
         try:
-            teardown_disaggregation(scheduler)
-            scheduler.gc_controller.on_cache_reset()
-            get_context().override("role_switch.flip", disaggregation_mode=new_role)
-            scheduler.init_disaggregation()
+            with pd_profile.timed("teardown_disaggregation"):
+                teardown_disaggregation(scheduler)
+            with pd_profile.timed("gc_controller.on_cache_reset"):
+                scheduler.gc_controller.on_cache_reset()
+            with pd_profile.timed("context.override"):
+                get_context().override("role_switch.flip", disaggregation_mode=new_role)
+            with pd_profile.timed("Scheduler.init_disaggregation"):
+                scheduler.init_disaggregation()
         except Exception as e:
             scheduler._pd_role_switch_unhealthy = True
             logger.critical(
@@ -275,10 +287,12 @@ def teardown_disaggregation(scheduler: Scheduler) -> None:
             scheduler.disagg_decode_prealloc_queue = None
         scheduler.disagg_decode_transfer_queue = None
         # clear socket ctx in CommonKVReceiver
-        CommonKVReceiver.close_all_sockets()
+        with pd_profile.timed("CommonKVReceiver.close_all_sockets"):
+            CommonKVReceiver.close_all_sockets()
     scheduler.disagg_metadata_buffers = None
     scheduler.req_to_metadata_buffer_idx_allocator = None
-    _release_prefix_cache_for_role_switch(scheduler)
+    with pd_profile.timed("_release_prefix_cache_for_role_switch"):
+        _release_prefix_cache_for_role_switch(scheduler)
 
 
 def _release_prefix_cache_for_role_switch(scheduler: Scheduler) -> None:

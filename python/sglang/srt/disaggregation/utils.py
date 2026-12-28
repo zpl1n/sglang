@@ -32,6 +32,7 @@ import torch.distributed as dist
 
 from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width, is_deepseek_dsa
+from sglang.srt.disaggregation import switch_profile as pd_profile
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.distributed.communication_tags import P2PTag
@@ -792,6 +793,7 @@ def poll_and_all_reduce_with_staging(
 class ReqToMetadataIdxAllocator:
     """A memory pool that maps a request to its first output token location."""
 
+    @pd_profile.timed("ReqToMetadataIdxAllocator.__init__")
     def __init__(
         self,
         size: int,
@@ -861,6 +863,7 @@ class MetadataBuffers:
             + 2
         )
 
+    @pd_profile.timed("MetadataBuffers.__init__")
     def __init__(
         self,
         size: int,

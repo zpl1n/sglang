@@ -15,6 +15,7 @@ import numpy.typing as npt
 import torch
 from prometheus_client import Counter
 
+from sglang.srt.disaggregation import switch_profile as pd_profile
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
@@ -290,6 +291,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
 
+    @pd_profile.timed("MooncakeKVManager.__init__")
     def __init__(
         self,
         args: KVArgs,
@@ -305,6 +307,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
+        pd_profile.observe_engine(self.engine)
         self.transport = MooncakeTransport(engine=self.engine)
         # Staging rings and DCP pack buffers by base address: they reach
         # register_fn as bare (ptr, size), and their senders hold that base.
@@ -398,14 +401,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 f"The environment variable SGLANG_DISAGGREGATION_THREAD_POOL_SIZE={transfer_thread_pool_size} must be "
                 f"greater than or equal to SGLANG_DISAGGREGATION_QUEUE_SIZE={transfer_queue_size}."
             )
-            self.executors = [
-                concurrent.futures.ThreadPoolExecutor(
-                    transfer_thread_pool_size // transfer_queue_size,
-                    initializer=bind_thread_to_device,
-                    initargs=(self.kv_args.gpu_id,),
-                )
-                for _ in range(transfer_queue_size)
-            ]
+            with pd_profile.timed("ThreadPoolExecutor.__init__"):
+                self.executors = [
+                    concurrent.futures.ThreadPoolExecutor(
+                        transfer_thread_pool_size // transfer_queue_size,
+                        initializer=bind_thread_to_device,
+                        initargs=(self.kv_args.gpu_id,),
+                    )
+                    for _ in range(transfer_queue_size)
+                ]
             self.enable_custom_mem_pool, self.custom_mem_pool_type = (
                 check_mooncake_custom_mem_pool_enabled()
             )
@@ -437,7 +441,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     ),
                     daemon=True,
                 )
-                t.start()
+                with pd_profile.timed("Thread.start"):
+                    t.start()
                 self._worker_threads.append(t)
             if self.enable_failed_session_probe:
                 self._failed_session_probe_shutdown = threading.Event()
@@ -446,7 +451,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     name="MooncakeFailedSessionProbe",
                     daemon=True,
                 )
-                t.start()
+                with pd_profile.timed("Thread.start"):
+                    t.start()
                 self._worker_threads.append(t)
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             self._staging_ctx = DecodeStagingContext() if self.enable_staging else None
@@ -454,6 +460,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self._init_staging_allocator()
             self.start_decode_thread()
 
+    @pd_profile.timed("MooncakeKVManager.init_engine")
     def init_engine(self):
         self.engine = get_mooncake_transfer_engine()
 
@@ -482,6 +489,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             for key, ptr in keyed_ptrs
         ]
 
+    @pd_profile.timed("MooncakeKVManager.register_buffer_to_engine")
     def register_buffer_to_engine(self):
         self.transport.register_all(self._kv_args_registrations())
 
@@ -492,6 +500,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             with self.connection_lock:
                 self.connection_pool.clear()
 
+    @pd_profile.timed("MooncakeKVManager.teardown")
     def teardown(self) -> None:
         """Stop worker threads and release transport resources so this
         KVManager can be discarded during a P<->D role switch.
@@ -500,6 +509,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         here; only mooncake-side registrations / sockets are released.
         """
         self._stopped = True
+        pd_profile.observe_engine(getattr(self, "engine", None), teardown=True)
 
         # Stop the failed-session probe loop (PREFILL role) if running.
         probe_shutdown = getattr(self, "_failed_session_probe_shutdown", None)
@@ -525,10 +535,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # Shutdown thread pool executors (PREFILL role).
         for executor in getattr(self, "executors", []):
             try:
-                executor.shutdown(wait=False, cancel_futures=True)
+                with pd_profile.timed("ThreadPoolExecutor.shutdown"):
+                    executor.shutdown(wait=False, cancel_futures=True)
             except TypeError:
                 # Python < 3.9 does not support cancel_futures
-                executor.shutdown(wait=False)
+                with pd_profile.timed("ThreadPoolExecutor.shutdown"):
+                    executor.shutdown(wait=False)
             except Exception:
                 logger.exception("Failed to shutdown executor on teardown")
         self.executors = []
@@ -537,37 +549,44 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # thread-safe, so don't close server_socket while a worker may poll it.
         workers_alive = False
         for t in self._worker_threads:
-            t.join(timeout=3.0)
-            workers_alive |= t.is_alive()
+            with pd_profile.timed("Thread.join"):
+                t.join(timeout=3.0)
+            alive = t.is_alive()
+            workers_alive |= alive
+            if alive:
+                pd_profile.count("join_timeouts")
         self._worker_threads = []
 
         # Drop the queues so their buffered tasks/senders are released too.
         self.transfer_queues = []
 
         # Close cached PUSH sockets (used by _connect for status sync).
-        with self._socket_lock:
-            for sock in self._socket_cache.values():
-                try:
-                    sock.close(linger=0)
-                except Exception:
-                    pass
-            for monitor in self._monitor_cache.values():
-                try:
-                    monitor.close()
-                except Exception:
-                    pass
-            self._socket_cache.clear()
-            self._monitor_cache.clear()
+        with pd_profile.timed("MooncakeKVManager.close_cached_sockets"):
+            with self._socket_lock:
+                for sock in self._socket_cache.values():
+                    try:
+                        sock.close(linger=0)
+                    except Exception:
+                        pass
+                for monitor in self._monitor_cache.values():
+                    try:
+                        monitor.close()
+                    except Exception:
+                        pass
+                self._socket_cache.clear()
+                self._monitor_cache.clear()
 
         try:
-            self.server_socket.close(linger=0)
+            with pd_profile.timed("server_socket.close"):
+                self.server_socket.close(linger=0)
         except Exception:
             logger.exception("Failed to close mooncake server_socket during teardown")
 
         # destroy() force-closes every socket in the context; plain term()
         # would block waiting on them.
         try:
-            self._zmq_ctx.destroy(linger=0)
+            with pd_profile.timed("zmq.Context.destroy"):
+                self._zmq_ctx.destroy(linger=0)
         except Exception:
             logger.exception("Failed to destroy mooncake zmq context during teardown")
 
@@ -575,7 +594,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if workers_alive:
                 self._tp_up_scratch.abandon()
             else:
-                self._tp_up_scratch.close()
+                with pd_profile.timed("tp_up_scratch.close"):
+                    self._tp_up_scratch.close()
         except Exception:
             logger.exception("Failed to release TP-up gather scratch on teardown")
         # Deregister memory from the transfer engine, staging buffers included.
@@ -4255,6 +4275,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         else:
             logger.error("Dropping unexpected %s on a decode rank", type(body).__name__)
 
+    @pd_profile.timed("MooncakeKVManager.start_prefill_thread")
     def start_prefill_thread(self):
         """This thread recvs pre-alloc notification from the decode engine"""
         # KVPoll.Bootstrapping -> KVPoll.WaitingForInput
@@ -4270,6 +4291,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         t.start()
         self._worker_threads.append(t)
 
+    @pd_profile.timed("MooncakeKVManager.start_decode_thread")
     def start_decode_thread(self):
         t = threading.Thread(
             target=self._serve_control_messages,

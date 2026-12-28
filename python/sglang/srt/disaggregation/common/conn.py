@@ -26,6 +26,7 @@ import torch.distributed as dist
 import zmq
 from aiohttp import web
 
+from sglang.srt.disaggregation import switch_profile as pd_profile
 from sglang.srt.disaggregation.base.conn import (
     BaseKVBootstrapServer,
     BaseKVManager,
@@ -387,6 +388,7 @@ class CommonKVManager(BaseKVManager):
         "Failed to get kvcache from prefill instance, it might be dead"
     )
 
+    @pd_profile.timed("CommonKVManager.__init__")
     def __init__(
         self,
         args: KVArgs,
@@ -497,15 +499,17 @@ class CommonKVManager(BaseKVManager):
         self.aux_writer_tp = self._resolve_aux_writer_tp()
 
         # bind zmq socket
-        self._zmq_ctx = zmq.Context()
+        with pd_profile.timed("zmq.Context.__init__"):
+            self._zmq_ctx = zmq.Context()
         # Raise libzmq's per-context socket cap because this manager caches two
         # sockets per decode endpoint, so large fleets can exceed the default.
         self._zmq_ctx.set(
             zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get()
         )
-        self.rank_port, self.server_socket = get_zmq_socket_on_host(
-            self._zmq_ctx, zmq.PULL, host=self.local_ip
-        )
+        with pd_profile.timed("get_zmq_socket_on_host"):
+            self.rank_port, self.server_socket = get_zmq_socket_on_host(
+                self._zmq_ctx, zmq.PULL, host=self.local_ip
+            )
         logger.debug(f"kv manager bind to {self.local_ip}:{self.rank_port}")
 
         self.request_status: Union[Dict[int, KVPoll], PPConsensusStore] = {}
@@ -2425,6 +2429,7 @@ class CommonKVManager(BaseKVManager):
             )
         return synced_port
 
+    @pd_profile.timed("CommonKVManager.register_to_bootstrap")
     def register_to_bootstrap(self):
         """Register prefill server info to bootstrap server via HTTP PUT."""
         if self.dist_init_addr:
@@ -2489,7 +2494,8 @@ class CommonKVManager(BaseKVManager):
         payload["aux_item_lens"] = self._required_aux_item_lens()
 
         if envs.SGLANG_RUST_SERVER.get() and self.attn_dp_size > 1:
-            topology_rows = get_parallel().world_group.all_gather_object(payload)
+            with pd_profile.timed("world_group.all_gather_object"):
+                topology_rows = get_parallel().world_group.all_gather_object(payload)
             # Every scheduler contributes a topology row. Only the scheduler
             # ranks that own a Rust listener populate their local registry.
             if self.kv_args.rust_http_port is None:
@@ -2509,11 +2515,13 @@ class CommonKVManager(BaseKVManager):
 
         self._register_topology_row(url, payload)
 
+    @pd_profile.timed("CommonKVManager._register_topology_row")
     def _register_topology_row(self, url: str, payload: Dict) -> None:
         max_retries, initial_delay, max_delay = 5, 1.0, 30.0
         for attempt in range(max_retries):
             try:
-                response = requests.put(url, json=payload, timeout=5)
+                with pd_profile.timed("bootstrap.requests.put"):
+                    response = requests.put(url, json=payload, timeout=5)
                 if response.status_code == 200:
                     logger.debug("Prefill successfully registered to bootstrap server.")
                     return
@@ -2534,7 +2542,8 @@ class CommonKVManager(BaseKVManager):
             delay = min(initial_delay * (2**attempt), max_delay) * (
                 0.75 + 0.25 * (time.monotonic() % 1)
             )
-            time.sleep(delay)
+            with pd_profile.timed("bootstrap.retry_sleep"):
+                time.sleep(delay)
         logger.error(
             f"Prefill instance failed to register to bootstrap server after {max_retries} retries"
         )

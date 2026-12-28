@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Callable, List, Mapping, NamedTuple, Optional
 import numpy as np
 import torch
 
+from sglang.srt.disaggregation import switch_profile as pd_profile
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
@@ -631,6 +632,7 @@ class PrefillBootstrapQueue:
     corrector_context: Optional[CorrectorContext] = None
     corrector_on_wire: bool = False
 
+    @pd_profile.timed("PrefillBootstrapQueue.__init__")
     def __init__(
         self,
         token_to_kv_pool: KVCache,

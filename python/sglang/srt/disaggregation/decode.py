@@ -48,6 +48,7 @@ import torch.distributed as dist
 
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.disaggregation import switch_profile as pd_profile
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import KVTransferDestination, StateType
 from sglang.srt.disaggregation.checksum import (
@@ -582,6 +583,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     prefix_destinations: int = 0
     prefix_destination_tokens: int = 0
 
+    @pd_profile.timed("DecodePreallocQueue.__init__")
     def __init__(
         self,
         req_to_token_pool: ReqToTokenPool,
@@ -3460,6 +3462,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     enable_host_receive: bool = False
 
+    @pd_profile.timed("DecodeTransferQueue.__init__")
     def __init__(
         self,
         req_to_metadata_buffer_idx_allocator: ReqToMetadataIdxAllocator,

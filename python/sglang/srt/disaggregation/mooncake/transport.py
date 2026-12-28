@@ -5,6 +5,7 @@ from typing import Dict, List, Sequence, Tuple
 import msgspec
 import numpy as np
 
+from sglang.srt.disaggregation import switch_profile as pd_profile
 from sglang.srt.disaggregation.transport.base import (
     BufferKey,
     Copy,
@@ -48,6 +49,7 @@ class MooncakeTransport(Transport):
     about 5 s (ADR #44186). The protocol's worker threads supply concurrency.
     """
 
+    @pd_profile.timed("MooncakeTransport.__init__")
     def __init__(self, *, engine):
         # Shared with HiCache, the encoder and elastic EP: close() never destroys it.
         self._engine = engine
@@ -64,6 +66,7 @@ class MooncakeTransport(Transport):
             [Registration(key=key, ptr=ptr, length=length, device=device)]
         )
 
+    @pd_profile.timed("MooncakeTransport.register_all")
     def register_all(self, registrations: Sequence[Registration]) -> None:
         """Register in one batch_register call: Ascend's MemFabric merges
         overlapping 2 MiB aligned ranges only within one batch."""
@@ -89,8 +92,11 @@ class MooncakeTransport(Transport):
             self._registrations[r.key] = region
         if new_regions:
             ptrs, lens = zip(*new_regions)
-            self._engine.batch_register(list(ptrs), list(lens))
+            with pd_profile.timed("engine.batch_register"):
+                self._engine.batch_register(list(ptrs), list(lens))
+            pd_profile.record_regions("register", new_regions)
 
+    @pd_profile.timed("MooncakeTransport.deregister")
     def deregister(self, keys: Sequence[BufferKey]) -> None:
         """Unregister `keys`, preserving regions still held by other keys."""
         released_regions = {
@@ -98,7 +104,9 @@ class MooncakeTransport(Transport):
         }
         unused_regions = released_regions - set(self._registrations.values())
         if unused_regions:
-            self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
+            with pd_profile.timed("engine.batch_deregister"):
+                rc = self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
+            pd_profile.record_regions("deregister", unused_regions, rc)
 
     def import_registration(
         self, *, session_id: str, bases: Dict[BufferKey, int]
@@ -153,5 +161,6 @@ class MooncakeTransport(Transport):
         """Lifts the engine's blacklist of a failed session when it answers."""
         return self._engine.send_probe(session_id)
 
+    @pd_profile.timed("MooncakeTransport.close")
     def close(self) -> None:
         self.deregister(list(self._registrations))
