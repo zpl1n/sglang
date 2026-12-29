@@ -878,6 +878,9 @@ class Scheduler(
         self.init_request_retirer()
 
         self.maybe_wire_uniboost_gamma_ada()
+        from sglang.srt.disaggregation.qwen4_handoff import init_handoff
+
+        self.qwen4_handoff = init_handoff(self)
 
         # Init PD disaggregation; its queues take the request retirer.
         self._pd_reuse_enabled = self._can_reuse_pd_registrations()
@@ -5382,7 +5385,14 @@ class Scheduler(
         if self._elastic_scale_down_in_transition():
             return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
 
-        if self.dllm_config is not None:
+        handoff = getattr(self, "qwen4_handoff", None)
+        if handoff is not None and handoff.active:
+            # Keep the resumed suffix isolated until every step is accounted for.
+            new_batch = None
+        elif handoff is not None and (req := handoff.waiting()) is not None:
+            running_batch = handoff.admit(running_batch, req)
+            new_batch = None
+        elif self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
         elif self._should_defer_prefill(running_batch):
             new_batch = None
@@ -6607,6 +6617,8 @@ class Scheduler(
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
+        if (handoff := getattr(self, "qwen4_handoff", None)) is not None:
+            handoff.record(batch)
         launch = self._on_step_launch(batch)
 
         if self.forward_sleep_time is not None:

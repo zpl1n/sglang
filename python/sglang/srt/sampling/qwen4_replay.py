@@ -26,6 +26,10 @@ def validate_replay(params, *, enabled, standalone, vocab_size, budget):
         or not len(prefix) <= params.max_new_tokens <= budget
     ):
         raise ValueError("Replay must fit max_new_tokens and the remaining context")
+    validate_greedy(params)
+
+
+def validate_greedy(params):
     # SamplingParams maps temperature=0 to top_k=1 and temperature=1.
     if (
         len(params.custom_params) != 1
@@ -51,7 +55,7 @@ def validate_replay(params, *, enabled, standalone, vocab_size, budget):
         or params.watermark
     ):
         raise ValueError(
-            "Qwen4 replay requires unconstrained greedy n=1, ignore_eos=true"
+            "Qwen4 diagnostics require unconstrained greedy n=1, ignore_eos=true"
         )
 
 
