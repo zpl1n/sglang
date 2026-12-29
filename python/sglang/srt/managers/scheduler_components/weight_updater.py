@@ -87,7 +87,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # The SchedulerWeightUpdaterManager methods Engine.collective_rpc may call.
-RPC_METHODS = ("save_remote_model", "save_sharded_model", "qwen4_tp_snapshot")
+RPC_METHODS = (
+    "save_remote_model",
+    "save_sharded_model",
+    "qwen4_tp_snapshot",
+    "qwen4_inplace_reshard",
+)
 
 
 def _merge_checksum_payloads(role_payloads: List[Tuple[str, Dict]]) -> Dict:
@@ -151,6 +156,7 @@ class SchedulerWeightUpdaterManager:
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
+    _inplace_tp: Any = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
@@ -717,6 +723,19 @@ class SchedulerWeightUpdaterManager:
                 "draft_url must be provided when draft model is enabled"
             )
             self.draft_worker.model_runner.weight_exporter.save_remote_model(draft_url)
+
+    def qwen4_inplace_reshard(self, params):
+        """Run on the live TP4 workers while the scheduler owns the engine."""
+        import json
+
+        from sglang.srt.weight_sync.qwen4_inplace import InplaceTP
+
+        if self._inplace_tp is None:
+            self._inplace_tp = InplaceTP()
+        report = self._inplace_tp.run(
+            self, get_parallel(), params, control_request_all_gather_object
+        )
+        return json.dumps(report, allow_nan=False)
 
     def qwen4_tp_snapshot(self, params):
         """Engine-only offline snapshot transfer. Never resize a live TP group."""

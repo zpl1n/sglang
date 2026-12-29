@@ -2048,6 +2048,10 @@ class Engine(EngineScoreMixin, EngineBase):
         )
         if not result.success:
             raise RuntimeError(f"collective_rpc {method!r} failed: {result.message}")
+        if method == "qwen4_inplace_reshard":
+            import json
+
+            return json.loads(result.message)
 
     def save_remote_model(self, **kwargs):
         self.collective_rpc("save_remote_model", **kwargs)

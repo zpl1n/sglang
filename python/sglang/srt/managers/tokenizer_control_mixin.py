@@ -993,6 +993,10 @@ class TokenizerControlMixin:
     async def collective_rpc(self: TokenizerManager, obj: RpcReqInput) -> RpcReqOutput:
         self.auto_create_handle_loop()
         results = await self.rpc_communicator(obj)
+        if obj.method == "qwen4_inplace_reshard":
+            if len(results) != 1:
+                raise RuntimeError("In-place TP requires one DP replica")
+            return results[0]
         errors = dict.fromkeys(r.message for r in results if not r.success)
         return RpcReqOutput(success=not errors, message="; ".join(errors))
 

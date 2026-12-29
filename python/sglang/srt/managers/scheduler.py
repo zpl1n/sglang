@@ -7813,13 +7813,17 @@ class Scheduler(
                     f"{recv_req.method!r} is not an RPC method; allowed: "
                     f"{', '.join(RPC_METHODS)}"
                 )
-            getattr(self.weight_updater, recv_req.method)(recv_req.parameters or {})
+            result = getattr(self.weight_updater, recv_req.method)(
+                recv_req.parameters or {}
+            )
         except Exception as e:
             error = str(e)
             logger.error(f"Failed to call rpc {recv_req.method}: {error}")
 
         errors = control_request_all_gather_object(error)
         errors = [e for e in dict.fromkeys(errors) if e is not None]
+        if not errors and recv_req.method == "qwen4_inplace_reshard":
+            return RpcReqOutput(success=True, message=result)
         return RpcReqOutput(success=not errors, message="; ".join(errors))
 
     def handle_update_weight_version(
