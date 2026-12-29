@@ -246,6 +246,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     UOCR_PAGE_GUARD_PROCESSOR,
     supports_sampling_mask,
 )
+from sglang.srt.sampling.qwen4_replay import REPLAY_KEY, validate_replay
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import (
     SamplingParams,
@@ -2664,6 +2665,40 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         sampling_params.normalize(self.tokenizer)
         sampling_params.verify(self.model_config.token_id_vocab_size)
         _validate_watermark_request(sampling_params)
+        if (
+            sampling_params.custom_params
+            and REPLAY_KEY in sampling_params.custom_params
+        ):
+            validate_replay(
+                sampling_params,
+                enabled=envs.SGLANG_ENABLE_QWEN4_REPLAY.get() == "1",
+                standalone=(
+                    isinstance(obj, GenerateReqInput)
+                    and any(
+                        arch in (self.model_config.hf_config.architectures or ())
+                        for arch in (
+                            "Qwen4MoeForConditionalGeneration",
+                            "Qwen4ExpForConditionalGeneration",
+                        )
+                    )
+                    and get_schedule().disable_overlap_schedule
+                    and not get_spec().speculative_algorithm
+                    and get_disagg().disaggregation_mode == "null"
+                    and not get_exec().features.enable_custom_logit_processor
+                    and not self.allow_auto_truncate
+                    and not obj.custom_logit_processor
+                    and not obj.session_params
+                    and not obj.session_id
+                    and not obj.return_sampling_mask
+                    and bool(input_ids_arr)
+                    and input_embeds is None
+                    and mm_inputs is None
+                ),
+                vocab_size=self.model_config.token_id_vocab_size,
+                budget=self.max_req_len
+                - len(input_ids_arr or ())
+                - self.num_reserved_tokens,
+            )
 
         # Build return object
         if isinstance(obj, GenerateReqInput):

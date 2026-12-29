@@ -16,6 +16,7 @@ from sglang.srt.sampling.custom_logit_processor import (
 )
 from sglang.srt.sampling.logit_bias import LogitBiasRows
 from sglang.srt.sampling.penalties import PenaltyRows
+from sglang.srt.sampling.qwen4_replay import replay_rows
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.watermarking.interface import WatermarkPrefill, WatermarkRows
 from sglang.srt.sampling.watermarking.runtime import build_watermark_prefill
@@ -125,6 +126,7 @@ class SamplingBatchInfo:
     grammars: Optional[List[Optional[BaseGrammarObject]]] = None
     custom_params: Optional[List[Optional[Dict[str, Any]]]] = None
     custom_logit_processors: Optional[List[ProcessorRows]] = None
+    qwen4_replay: Optional[torch.Tensor] = None
     # The watermark rows' seeds and unfinished prefill chunks (see
     # `WatermarkPrefill`), None when no row seeds and every row commits.
     watermark_prefill: Optional[WatermarkPrefill] = None
@@ -171,6 +173,8 @@ class SamplingBatchInfo:
 
         grammars = [r.grammar for r in reqs]
         self.grammars = grammars if any(grammars) else None
+        if envs.SGLANG_ENABLE_QWEN4_REPLAY.get() == "1":
+            self.qwen4_replay = replay_rows(reqs, self.device)
 
         # Group the step's requests by custom logit processor.
         enable_custom_processor = get_exec().features.enable_custom_logit_processor

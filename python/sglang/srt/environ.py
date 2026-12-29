@@ -374,6 +374,7 @@ class Envs:
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+    SGLANG_ENABLE_QWEN4_REPLAY = EnvStr("0")
     # Qwen4 on SM120: fold each gated hyper-connection combine into the next
     # stage's mix for 1..16 rows (decode and speculative verify).
     SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)

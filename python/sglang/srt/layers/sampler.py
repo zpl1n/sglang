@@ -30,6 +30,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_server_args,
 )
+from sglang.srt.sampling.qwen4_replay import apply_replay
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.utils.aiter import use_aiter
@@ -203,6 +204,12 @@ class Sampler(nn.Module):
         )
         sampling_mask_capture = None
 
+        replay = getattr(sampling_info, "qwen4_replay", None)
+        replay_logprobs = None
+        if replay is not None and return_logprob and not sampling_info.facts.all_greedy:
+            # A mixed batch can truncate or mutate logits during sampling.
+            replay_logprobs = torch.log_softmax(logits.index_select(0, replay[0]), -1)
+
         if sampling_info.facts.all_greedy:
             _trace_e2e_sampler("greedy_enter")
             if _use_aiter and not _disable_aiter_greedy_sample:
@@ -336,6 +343,16 @@ class Sampler(nn.Module):
                 logprobs = target_logprobs
             elif SGLANG_RETURN_ORIGINAL_LOGPROB:
                 logprobs = original_logprobs
+
+        if replay is not None:
+            apply_replay(
+                replay,
+                batch_next_token_ids,
+                logprobs if return_logprob else None,
+                replay_logprobs,
+            )
+
+        if return_logprob:
             logprob_result = self.output_logprob_processor.compute_logprobs(
                 logprobs,
                 top_logprobs_nums,
