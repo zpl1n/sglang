@@ -1549,6 +1549,9 @@ class Envs:
     SGLANG_NPU_USE_FIAS_V2_BSND = EnvBool(False)
     # A3 images without the GBSA vendor kernels can reuse masked FIA in eager mode.
     SGLANG_NPU_QSA_EAGER_FIA = EnvBool(False)
+    # Use single-query GBSA schedules for ordinary eager QSA decode.
+    # SGLANG_NPU_QSA_EAGER_FIA takes precedence on devices without GBSA.
+    SGLANG_NPU_QSA_BATCH_INVARIANT = EnvBool(False)
     # Keep SDMA-registered KV in the normal allocator across rollout sleep.
     SGLANG_NPU_KEEP_KV_RESIDENT = EnvBool(False)
     # BF16 wo_a: use F.linear for single-local-group decode (Flash TP8),

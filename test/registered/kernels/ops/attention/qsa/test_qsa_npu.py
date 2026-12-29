@@ -44,6 +44,122 @@ def test_eager_fia_uses_each_rows_pages_and_visible_length(monkeypatch):
         assert gbsa is None
 
 
+def _decode_metadata(
+    monkeypatch, pages, visible, *, graph=False, mode=ForwardMode.DECODE, spec_info=None
+):
+    from sglang.srt.hardware_backend.npu.attention import qsa
+
+    # The indexer is independent of the GBSA schedule and can reuse block IDs.
+    monkeypatch.setattr(qsa, "get_parallel", lambda: SimpleNamespace(attn_tp_size=1))
+    backend = SimpleNamespace(
+        runner=SimpleNamespace(
+            model_config=SimpleNamespace(
+                get_num_attention_heads=lambda tp: 3,
+                get_num_kv_heads=lambda tp: 1,
+                head_dim=256,
+            )
+        ),
+        qsa_profile=SimpleNamespace(compress_ratio=4, block_topk=512),
+        _mtp_shared_sparse_indices=object(),
+    )
+    indexer = SimpleNamespace(
+        token_to_kv_pool=SimpleNamespace(page_size=128),
+        is_cuda_graph=graph,
+        graph_compressed_page_table=pages,
+        decode_page_table=pages,
+        decode_logical_positions=visible - 1,
+        sequence_lengths=visible,
+    )
+    return qsa.build_indexer_and_attention_metadata(
+        backend, indexer, None, mode, spec_info
+    )[1]
+
+
+def test_gbsa_batch_invariant_decode(monkeypatch):
+    from sglang.srt.hardware_backend.npu.attention import qsa
+
+    monkeypatch.setattr(qsa.envs.SGLANG_NPU_QSA_EAGER_FIA, "get", lambda: False)
+    enabled = False
+    monkeypatch.setattr(qsa.envs.SGLANG_NPU_QSA_BATCH_INVARIANT, "get", lambda: enabled)
+    pages = torch.tensor([[1, 3, 5], [4, 0, 0], [0, 0, 0]], dtype=torch.int32)
+    visible = torch.tensor([257, 65, 0], dtype=torch.int32)
+    schedules, launches = [], []
+
+    def schedule(meta):
+        schedules.append(meta)
+        return len(schedules)
+
+    def gbsa(q, k, v, blocks, scale, meta):
+        launches.append(meta.schedule)
+        return q + blocks[:, :1, None]
+
+    monkeypatch.setattr(qsa.GBSAMetadata, "_build_schedule", schedule)
+    monkeypatch.setattr(qsa, "_gbsa", gbsa)
+    baseline = _decode_metadata(monkeypatch, pages, visible)
+    assert baseline.per_query_gbsa_metadata is schedules[0]
+    assert baseline.prefill == []
+    enabled = True
+    single = _decode_metadata(monkeypatch, pages[:1], visible[:1])
+    assert single.per_query_gbsa_metadata is schedules[1]
+
+    schedules.clear()
+    stable = _decode_metadata(monkeypatch, pages, visible)
+    assert len(schedules) == 3
+    for i, meta in enumerate(schedules):
+        assert torch.equal(meta.pages, pages[i : i + 1])
+        assert meta.options["cu_seqlens_q"].tolist() == [0, 1]
+        assert meta.options["seqused_kv"].tolist() == [max(1, visible[i].item())]
+        assert meta.schedule_counts.tolist() == [[visible[i].item() // 4]]
+
+    # Reuse each row schedule across layers, with fresh layer-local IDs.
+    q = torch.arange(3.0).reshape(3, 1, 1)
+    kv = torch.zeros(128, 1, 1)
+    for layer in range(2):
+        ids = torch.tensor([[9], [2], [8]]) + layer
+        actual = qsa.forward_npu_qsa_block_path(q, kv, kv, ids, 1.0, stable)
+        assert torch.equal(actual, q + ids[:, :1, None])
+    assert launches == [1, 2, 3, 1, 2, 3]
+    assert len(schedules) == 3
+
+    with pytest.raises(ValueError, match="requires eager decode"):
+        _decode_metadata(monkeypatch, pages, visible, graph=True)
+    for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+        with pytest.raises(ValueError, match="speculative"):
+            _decode_metadata(monkeypatch, pages, visible, mode=mode, spec_info=object())
+    monkeypatch.setattr(qsa.envs.SGLANG_NPU_QSA_EAGER_FIA, "get", lambda: True)
+    fia = _decode_metadata(monkeypatch, pages, visible)
+    assert [length for _, _, length, _ in fia.prefill] == [257, 65, 1]
+    assert len(schedules) == 3
+
+
+def test_gbsa_batch_invariant_exact_output(monkeypatch):
+    from sglang.srt.hardware_backend.npu.attention import qsa
+
+    if not qsa.is_npu_arch35():
+        pytest.skip("Native GBSA comparison requires Ascend arch35")
+    monkeypatch.setattr(qsa.envs.SGLANG_NPU_QSA_EAGER_FIA, "get", lambda: False)
+    enabled = False
+    monkeypatch.setattr(qsa.envs.SGLANG_NPU_QSA_BATCH_INVARIANT, "get", lambda: enabled)
+    gen = torch.Generator().manual_seed(42)
+    q = torch.randn(2, 3, 256, generator=gen, dtype=torch.bfloat16).npu()
+    k, v = torch.randn(2, 6 * 128, 1, 256, generator=gen, dtype=q.dtype).npu().unbind()
+    pages = torch.tensor([[1, 3, 5], [4, 0, 0]], dtype=torch.int32, device="npu")
+    visible = torch.tensor([257, 65], dtype=torch.int32, device="npu")
+    ids = torch.arange(512, dtype=torch.int32, device="npu")
+    blocks = torch.where(ids < (visible[:, None] // 4), ids, -1)
+
+    def run(order):
+        meta = _decode_metadata(monkeypatch, pages[order], visible[order])
+        return qsa.forward_npu_qsa_block_path(
+            q[order], k, v, blocks[order], 1 / 16, meta
+        )
+
+    reference = torch.cat([run([0]), run([1])])
+    enabled = True
+    for order in ([0, 1], [1, 0]):
+        torch.testing.assert_close(run(order), reference[order], atol=0, rtol=0)
+
+
 @pytest.fixture
 def runtime_context():
     publish(ServerArgs(model_path="dummy", speculative_num_draft_tokens=4), role="test")

@@ -417,10 +417,19 @@ def build_indexer_and_attention_metadata(
             visible = torch.minimum(visible, indexer_metadata.get_seqlens_expanded())
 
     # In both layouts, visible now holds one KV length per query.
-    npu_qsa = NPUQSAIndexerMetadata(indexer_metadata.is_cuda_graph, mode, spec_info)
     npu_attention = NPUQSAAttentionMetadata(page_size, visible)
     if npu_attention.eager_fia and indexer_metadata.is_cuda_graph:
         raise ValueError("SGLANG_NPU_QSA_EAGER_FIA requires eager execution")
+    stable_decode = False
+    if not npu_attention.eager_fia and envs.SGLANG_NPU_QSA_BATCH_INVARIANT.get():
+        if mode.is_target_verify() or (mode.is_decode() and spec_info is not None):
+            raise ValueError(
+                "SGLANG_NPU_QSA_BATCH_INVARIANT does not support speculative decoding"
+            )
+        stable_decode = mode.is_decode()
+        if stable_decode and indexer_metadata.is_cuda_graph:
+            raise ValueError("SGLANG_NPU_QSA_BATCH_INVARIANT requires eager decode")
+    npu_qsa = NPUQSAIndexerMetadata(indexer_metadata.is_cuda_graph, mode, spec_info)
     if use_per_request_prefill:
         sizes = batch.extend_seq_lens_cpu
         cu_q_cpu = list(accumulate(sizes, initial=0))
@@ -434,7 +443,9 @@ def build_indexer_and_attention_metadata(
         cu_q = torch.arange(
             visible.numel() + 1, device=visible.device, dtype=torch.int64
         )
-        npu_attention.prepare_per_query(cu_q, pages, heads, profile)
+        npu_attention.prepare_per_query(
+            cu_q, pages, heads, profile, stable_decode=stable_decode
+        )
         # Draft decode can reuse the selected blocks and skip the indexer.
         if not (mode.is_decode() and backend._mtp_shared_sparse_indices is not None):
             npu_qsa.prepare_per_query(cu_q, pages, visible, profile)
@@ -626,7 +637,7 @@ class NPUQSAAttentionMetadata:
                         )
                     )
 
-    def prepare_per_query(self, cu_q, pages, heads, profile):
+    def prepare_per_query(self, cu_q, pages, heads, profile, *, stable_decode=False):
         """Use each query's own page table, including every verify token."""
         if self.eager_fia:
             # FIA takes a host KV length. Read lengths once per batch, then reuse
@@ -635,10 +646,29 @@ class NPUQSAAttentionMetadata:
                 row = slice(i, i + 1)
                 self.prefill.append((row, pages[row], max(1, length), None))
             return
+        lengths = self.visible.clamp_min(_GBSA_MIN_KV_LENGTH)
+        if stable_decode and self.visible.numel() > 1:
+            # GBSA can split a query across cores differently when its peers
+            # change. Reuse the grouped execution path with a single-query
+            # schedule per row, built once for all layers without a host read.
+            for i in range(self.visible.numel()):
+                row = slice(i, i + 1)
+                metadata = GBSAMetadata(
+                    pages[row],
+                    cu_q[:2],
+                    lengths[row],
+                    self.visible[row],
+                    heads,
+                    max_query=1,
+                    profile=profile,
+                    page_size=self.page_size,
+                )
+                self.prefill.append((row, None, None, metadata))
+            return
         self.per_query_gbsa_metadata = GBSAMetadata(
             pages,
             cu_q,
-            self.visible.clamp_min(_GBSA_MIN_KV_LENGTH),
+            lengths,
             self.visible,
             heads,
             max_query=1,
