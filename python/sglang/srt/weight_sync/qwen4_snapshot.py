@@ -67,7 +67,10 @@ def _config(model, params):
     return config
 
 
+@torch.inference_mode()
 def _refresh(model):
+    # GDN may create its transposed cache inside an inference-only forward.
+    # A plain no_grad scope cannot update such a tensor in place.
     for layer in model.modules():
         refresh = getattr(layer, "refresh_gemma_weight", None)
         if refresh is not None:

@@ -9,7 +9,7 @@ import torch
 from torch import nn
 
 from sglang.srt.weight_sync.qwen4_reshard import reshard_parameter, same_bits
-from sglang.srt.weight_sync.qwen4_snapshot import qwen4_tp_snapshot
+from sglang.srt.weight_sync.qwen4_snapshot import _refresh, qwen4_tp_snapshot
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -64,6 +64,16 @@ class TinyModel(nn.Module):
 
 
 class TestReshard(unittest.TestCase):
+    @torch.no_grad()
+    def test_refresh_keeps_inference_cache_storage(self):
+        model = TinyModel(2, 0)
+        with torch.inference_mode():
+            cached = model._conv_weights_t = torch.zeros_like(model._conv_weights_t)
+        self.assertTrue(torch.is_inference(cached))
+        _refresh(model)
+        self.assertIs(cached, model._conv_weights_t)
+        self.assertTrue(torch.equal(cached, model.conv_weights.t()))
+
     def test_qkv_and_kv_replicas(self):
         shards = [qkv(4, r) for r in range(4)]
         name = "model.layers.3.qkv_proj.weight"
