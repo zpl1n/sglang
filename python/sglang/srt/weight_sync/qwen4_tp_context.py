@@ -69,6 +69,9 @@ def _tp2_args(primary):
     fields = msgspec.structs.asdict(primary)
     fields.update(changes)
     args = type(primary)(**deepcopy(fields))
+    # caller_supplied() consults this snapshot when computing KV sizing.
+    # The embedded runner has explicit limits independent of its parent.
+    args._raw_input = msgspec.structs.asdict(args)
     args._resolved_overrides = deepcopy(getattr(primary, "_resolved_overrides", []))
     declare_resolution(args, "qwen4.embedded_tp2", **changes)
     args._resolution_finished = primary._resolution_finished

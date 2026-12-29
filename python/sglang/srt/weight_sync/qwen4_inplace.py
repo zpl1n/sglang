@@ -8,6 +8,7 @@ Only small control records cross the CPU group. No tensor is serialized.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from dataclasses import dataclass
@@ -97,6 +98,7 @@ def _phase(name, fn, gather):
     try:
         result = fn()
     except Exception as exc:
+        logging.getLogger(__name__).exception("TP change phase %s failed", name)
         error = f"{type(exc).__name__}: {exc}"
     rows = gather(
         {"error": error, "result": result, "seconds": time.perf_counter() - start}

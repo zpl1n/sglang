@@ -65,7 +65,9 @@ class TestTP2Runner(unittest.TestCase):
             is_startup_weight_load_overlap=False,
         )
         self.launch = Mock()
+        self.sizing = Mock()
         modules = {
+            "arg_groups.auto_kv_sizing": self.sizing,
             "runtime_context": NS(
                 get_context=lambda: self.context,
                 get_device=lambda: NS(gpu_id=3),
@@ -128,6 +130,10 @@ class TestTP2Runner(unittest.TestCase):
             tp2.model.weight.copy_(torch.eye(3))
         self.assertEqual(tp2.generate([1, 2], max_new_tokens=1), [2])
         self.construct.assert_called_once()
+        self.sizing.decide_auto_kv_sizing.assert_called_once_with(self.args)
+        self.sizing.record_auto_kv_sizing.assert_called_once_with(
+            self.args, self.sizing.decide_auto_kv_sizing.return_value
+        )
         self.runner.alloc_memory_pool.assert_called_once()
         self.runner.init_attention_backends.assert_called_once()
         self.runner.init_cuda_graphs.assert_called_once()

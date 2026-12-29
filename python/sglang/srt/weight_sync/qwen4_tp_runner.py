@@ -137,6 +137,10 @@ class _TP2Runner:
 @torch.no_grad()
 def build_tp2_runner(scheduler, binding):
     """Build a dummy TP2 target once using the binding's existing parallel groups."""
+    from sglang.srt.arg_groups.auto_kv_sizing import (
+        decide_auto_kv_sizing,
+        record_auto_kv_sizing,
+    )
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.configs.model_execution import (
         ModelRole,
@@ -178,6 +182,9 @@ def build_tp2_runner(scheduler, binding):
 
     args = binding.server_args
     config = ModelConfig.from_server_args(args)
+    # Publishing the TP2 view bypasses the CLI memory hook. Record its own
+    # resolved decision before the runner validates and allocates the KV pool.
+    record_auto_kv_sizing(args, decide_auto_kv_sizing(args))
     # ModelRunner measures available memory but does not reinitialize HCCL.
     # Mamba SSU and GEMM kernels were selected by the host scheduler.
     bootstrap.init_layer_runtime(model_config=config)

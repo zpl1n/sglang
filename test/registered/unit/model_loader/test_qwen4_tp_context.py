@@ -117,6 +117,9 @@ class TestEmbeddedTP2(unittest.TestCase):
             with self.subTest(rank=rank), engine(rank) as scheduler:
                 source = scheduler.context
                 binding = build_tp2_context(scheduler)
+                raw = binding.server_args._raw_input
+                self.assertEqual(raw["mem_fraction_static"], 0.93)
+                self.assertEqual(raw["tp_size"], 2)
                 replica, local = divmod(rank, 2)
                 self.assertEqual((binding.replica, binding.rank), (replica, local))
                 self.assertIs(rc.get_context(), source)
