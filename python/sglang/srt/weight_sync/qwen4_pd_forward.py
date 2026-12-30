@@ -122,8 +122,9 @@ def run_pd(
     tp: int,
     prefill: bool,
     version: str,
+    budget: int = 4,
 ) -> dict:
-    """Run one extend or three decodes, using only the active layout's weights."""
+    """Run one extend or budget - 1 decodes, using only the active layout's weights."""
     from sglang.srt.runtime_context import get_parallel
 
     _check_root(root, rank)
@@ -147,19 +148,28 @@ def run_pd(
         or not isinstance(version, str)
         or not version.strip()
         or not ids
-        or len(ids) + 4
+        or type(budget) is not int
+        or not 2 <= budget <= 16
+        or len(ids) + budget
         > min(runner.model_config.context_len, runner.max_total_num_tokens)
     ):
         raise ValueError("Invalid Qwen4 PD placement, transaction or request")
     path = root / f"pd-{sequence}-{rank}.json"
     failed = root / f"pd-{sequence}.failed"
     digest = _digest(ids)
-    header = dict(sequence=sequence, rank=rank, tp=tp, version=version, prompt=digest)
+    header = dict(
+        sequence=sequence,
+        rank=rank,
+        tp=tp,
+        version=version,
+        prompt=digest,
+        budget=budget,
+    )
     with runner.model_context():
         try:
             vote = None
             try:
-                batch = _prompt_batch(runner, ids, 4)
+                batch = _prompt_batch(runner, ids, budget)
                 first = None
                 if prefill:
                     if path.exists() or failed.exists():
@@ -168,7 +178,7 @@ def run_pd(
                     first, meta = _restore(
                         runner, batch, transport, path, failed, header
                     )
-                vote = (sequence, version, digest, prefill, first)
+                vote = (sequence, version, digest, budget, prefill, first)
             finally:
                 _agree(parallel, vote)
 
@@ -183,7 +193,7 @@ def run_pd(
                 # row before each forward and never re-execute the prompt.
                 tokens = [first]
                 next_ids = torch.tensor([first], dtype=torch.int64, device=batch.device)
-                for _ in range(3):
+                for _ in range(1, budget):
                     batch.input_ids = next_ids.to(torch.int64)
                     batch.prepare_for_decode()
                     next_ids = _forward(runner, batch)
@@ -194,7 +204,7 @@ def run_pd(
                 nbytes=meta["nbytes"],
                 transfer_ms=meta["transfer_ms"],
                 prefill_steps=int(prefill),
-                decode_steps=0 if prefill else 3,
+                decode_steps=0 if prefill else budget - 1,
                 checksum_verified=not prefill and bool(meta.get("sha256")),
             )
         except Exception:

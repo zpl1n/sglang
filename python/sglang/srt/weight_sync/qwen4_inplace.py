@@ -7,6 +7,7 @@ Only small control records cross the CPU group. No tensor is serialized.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -47,6 +48,53 @@ def _sync():
     torch.npu.synchronize()
 
 
+# Keep the manifest/ready file namespaces disjoint from the verification probes.
+_ONLINE_BASE = 1 << 62
+
+
+def _check_ids(ids, vocab):
+    if (
+        not isinstance(ids, list)
+        or not 1 <= len(ids) <= 1024
+        or any(type(i) is not int or not 0 <= i < vocab for i in ids)
+    ):
+        raise ValueError("Invalid text token IDs")
+
+
+def _online_requests(params, vocab):
+    target = params["target_tp"]
+    payload = params["requests"]
+    if (
+        type(target) is not int
+        or target not in (2, 4)
+        or not isinstance(payload, str)
+        or len(payload) > 65536
+    ):
+        raise ValueError("Invalid online TP layout or payload")
+    requests = json.loads(payload)
+    if not isinstance(requests, list) or len(requests) > 4 // target:
+        raise ValueError("Expected at most one request per active PD pair")
+    seen = set()
+    for req in requests:
+        if not isinstance(req, dict) or set(req) != {"rid", "ids", "budget"}:
+            raise ValueError("Expected rid, ids and budget per PD request")
+        rid = req["rid"]
+        if (
+            not isinstance(rid, str)
+            or not 1 <= len(rid) <= 128
+            or not rid.isascii()
+            or not rid.isprintable()
+            or not rid.strip()
+            or rid in seen
+            or type(req["budget"]) is not int
+            or not 2 <= req["budget"] <= 16
+        ):
+            raise ValueError("Expected distinct request IDs and budgets of 2..16")
+        seen.add(rid)
+        _check_ids(req["ids"], vocab)
+    return requests
+
+
 def _check_request(manager, parallel, params):
     if os.environ.get("SGLANG_QWEN4_INPLACE_TP") != "1":
         raise ValueError("In-process TP switching is disabled")
@@ -75,30 +123,32 @@ def _check_request(manager, parallel, params):
     action = params.get("action")
     if action == "prepare" and set(params) == {"action"}:
         return None
-    if action == "pd":
-        if set(params) != {"action", "input_ids", "sequence", "kind"}:
+    if action in ("pd", "pd_online"):
+        fields = (
+            {"requests", "target_tp"}
+            if action == "pd_online"
+            else {"input_ids", "kind"}
+        )
+        if set(params) != {"action", "sequence"} | fields:
             raise ValueError("Expected one exclusive PD step")
         if (
             os.getenv("SGLANG_QWEN4_PD_SIDE") not in ("regular", "fast")
             or not os.getenv("SGLANG_QWEN4_PD_ROOT")
             or not os.getenv("SGLANG_QWEN4_PD_VERSION")
             or type(params["sequence"]) is not int
-            or params["sequence"] < 0
-            or params["kind"] not in ("baseline", "verify", "warmup", "timed")
+            or not 0 <= params["sequence"] < _ONLINE_BASE
         ):
             raise ValueError("Invalid paired PD configuration")
+        if action == "pd_online":
+            return _online_requests(params, runner.model.config.vocab_size)
+        if params["kind"] not in ("baseline", "verify", "warmup", "timed"):
+            raise ValueError("Invalid paired PD stage")
     elif action != "roundtrip" or set(params) != {"action", "input_ids"}:
         raise ValueError("Expected prepare or roundtrip with input_ids")
     if not isinstance(params["input_ids"], str) or len(params["input_ids"]) > 32768:
         raise ValueError("Expected a token ID JSON string")
     ids = json.loads(params["input_ids"])
-    vocab = runner.model.config.vocab_size
-    if (
-        not isinstance(ids, list)
-        or not 1 <= len(ids) <= 1024
-        or any(type(i) is not int or not 0 <= i < vocab for i in ids)
-    ):
-        raise ValueError("Invalid text token IDs")
+    _check_ids(ids, runner.model.config.vocab_size)
     return ids
 
 
@@ -131,6 +181,7 @@ class InplaceTP:
     failed: bool = False
     rounds: int = 0
     pd_sequence: int = -1
+    online_sequence: int = -1
     pd_kind: str = ""
     transport: Any = None
     strided: Any = None
@@ -145,9 +196,35 @@ class InplaceTP:
         def validate():
             nonlocal ids
             ids = _check_request(manager, parallel, params)
+            if params["action"] == "pd_online":
+                if (
+                    self.pd_sequence != 4
+                    or self.pd_kind != "warmup"
+                    or self.strided is None
+                    or not self.strided.validated
+                    or params["sequence"] != self.online_sequence + 1
+                ):
+                    raise ValueError(
+                        "Expected verified, warmed strided PD and ordered online steps"
+                    )
+                # An empty queue command commits a new layout. A nonempty
+                # command only dispatches on the currently committed layout.
+                if bool(ids) != (params["target_tp"] == self.strided.next_tp):
+                    raise ValueError("Switch and serve must be separate online steps")
+                # Idle lanes skip subgroup forwards. Agree on the request
+                # count and contents across the original four ranks first.
+                return hashlib.sha256(
+                    json.dumps(params, sort_keys=True).encode()
+                ).hexdigest()
             if params["action"] == "pd":
                 seq = params["sequence"]
                 kind = params["kind"]
+                if self.online_sequence >= 0 and (
+                    kind != "verify" or (seq == 5 and self.strided.next_tp != 4)
+                ):
+                    raise ValueError(
+                        "Restore TP4 before the final verification round trip"
+                    )
                 if (
                     seq != self.pd_sequence + 1
                     or (seq == 0) != (kind == "baseline")
@@ -169,10 +246,10 @@ class InplaceTP:
         readiness = _phase("preflight", validate, gather)
         if any(r["result"] != readiness[0]["result"] for r in readiness):
             raise RuntimeError("Inconsistent TP preparation across ranks")
-        if params["action"] in ("roundtrip", "pd") and self.tp2 is None:
+        if params["action"] != "prepare" and self.tp2 is None:
             raise RuntimeError("Call prepare once before timing TP changes")
         try:
-            if params["action"] == "pd":
+            if params["action"] in ("pd", "pd_online"):
                 return self._pd_request(manager, parallel, params, ids, gather)
             return self._run(manager, parallel, ids, gather)
         except Exception:
@@ -189,9 +266,14 @@ class InplaceTP:
         scheduler = manager.scheduler
         primary = manager.tp_worker.model_runner
         rank = parallel.tp_rank
-        seq = params["sequence"]
-        kind = params["kind"]
-        target = 2 if seq % 2 else 4
+        online = params["action"] == "pd_online"
+        seq = params["sequence"] + (_ONLINE_BASE if online else 0)
+        if online:
+            kind = "serve" if ids else "switch"
+            target = params["target_tp"]
+        else:
+            kind = params["kind"]
+            target = 2 if seq % 2 else 4
         verify = kind == "verify"
         slot = os.environ["SGLANG_QWEN4_PD_SIDE"]
         root = Path(os.environ["SGLANG_QWEN4_PD_ROOT"])
@@ -216,7 +298,9 @@ class InplaceTP:
             _sync()
 
         def drain():
-            if not manager.flush_cache():
+            # Invalidate request and KV slots as usual but keep the allocator
+            # warm between waves of the exclusive online workload.
+            if not manager.flush_cache(empty_cache=not online):
                 raise RuntimeError("Could not drain the primary cache")
             _sync()
 
@@ -258,8 +342,6 @@ class InplaceTP:
             # prompt and version as well, even across independent Engines.
             if rank != 0:
                 return
-            import hashlib
-
             record = json.dumps(
                 [seq, kind, version, target, self.strided is not None, ids]
             ).encode()
@@ -275,14 +357,22 @@ class InplaceTP:
             # Split one of the pairs in the opposite direction so two cards
             # on each engine change both the role and the shard layout.
             prefill = (slot == "regular") == (target == 4 or self.binding.replica == 1)
+            request_ids, budget = ids, 4
+            if online:
+                lane = self.binding.replica if target == 2 else 0
+                if lane >= len(ids):
+                    return {"role": "idle"}
+                req = ids[lane]
+                request_ids, budget = req["ids"], req["budget"]
             runner = self.tp2.runner if target == 2 else primary
             # Only the untimed acceptance probes copy state back to the host.
             self.transport._checksum = verify or seq == 0
             with self.binding.activate() if target == 2 else nullcontext():
                 result = run_pd(
                     runner,
-                    ids,
+                    request_ids,
                     self.transport,
+                    budget=budget,
                     root=root,
                     sequence=seq,
                     rank=rank,
@@ -291,6 +381,8 @@ class InplaceTP:
                     version=version,
                 )
                 _sync()
+            if online:
+                result["rid"] = req["rid"]
             return result
 
         try:
@@ -301,16 +393,21 @@ class InplaceTP:
                 if self.binding.exchange_group is not None:
                     _phase("transfer_plan", prepare_plan, gather)
             participants = _phase("storage", participant, gather)
-            weights = _phase("weights", transfer, gather) if seq else []
+            weights = (
+                _phase("weights", transfer, gather) if seq and kind != "serve" else []
+            )
             scheduler.feed_watchdog()
             _phase("commit", rendezvous, gather)
-            response = _phase("pd", serve, gather)
+            response = _phase("pd", serve, gather) if kind != "switch" else []
             if verify:
                 _phase("validate_storage", participant, gather)
-            self.pd_sequence = seq
-            self.pd_kind = kind
+            if online:
+                self.online_sequence = params["sequence"]
+            else:
+                self.pd_sequence = seq
+                self.pd_kind = kind
             return dict(
-                sequence=seq,
+                sequence=params["sequence"],
                 tp=target,
                 participants=participants,
                 transfer=weights,
