@@ -1,10 +1,14 @@
 """CPU-only tests of Mooncake ownership and drain barriers during PD handoff."""
 
 import concurrent.futures
+import socket
 import threading
 import unittest
 from queue import SimpleQueue
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import zmq
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -19,6 +23,9 @@ class TestRegistrationHandoff(unittest.TestCase):
         m = self.manager = conn.MooncakeKVManager.__new__(conn.MooncakeKVManager)
         m.disaggregation_mode = DisaggregationMode.PREFILL
         m._stopped = False
+        m._control_wakeup = None
+        m.server_args = SimpleNamespace(enable_pd_role_switch=True)
+        m.deferred_bootstrap = None
         m.enable_staging = False
         m._staging_keys = {}
         m._draft_head_packer = None
@@ -67,6 +74,71 @@ class TestRegistrationHandoff(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "already stopped"):
             m.teardown(preserve_registration=True)
 
+    def test_control_recv_wakes_before_long_poll_expires(self):
+        m = self.manager
+        m._handoff_timeout_s = 1
+        m._zmq_ctx = zmq.Context()
+        self.addCleanup(m._zmq_ctx.destroy, linger=0)
+        m.server_socket = m._zmq_ctx.socket(zmq.PULL)
+        m.server_socket.bind("inproc://handoff-control")
+        sender = m._zmq_ctx.socket(zmq.PUSH)
+        sender.connect("inproc://handoff-control")
+        recv = m._make_control_recv()
+        reader, writer = m._control_wakeup
+        self.addCleanup(reader.close)
+        self.addCleanup(writer.close)
+        frames = [b"control", b"payload"]
+        received = []
+        parked = threading.Event()
+        original_poll = zmq.Poller.poll
+
+        def long_poll(poller, timeout=None):
+            # Only the second poll has no pending control data. An explicit
+            # wakeup must interrupt it before the one-second join deadline.
+            if received:
+                parked.set()
+            return original_poll(poller, 3000)
+
+        def worker_fn():
+            received.append(recv())
+            received.append(recv())
+
+        worker = threading.Thread(target=worker_fn, daemon=True)
+        m._worker_threads.append(worker)
+        with patch.object(zmq.Poller, "poll", long_poll):
+            sender.send_multipart(frames)
+            worker.start()
+            try:
+                self.assertTrue(parked.wait(2))
+                self.assertEqual(received, [frames])
+                self.assertIs(m.teardown(preserve_registration=True), self.transport)
+            finally:
+                if worker.is_alive():
+                    # A broken wakeup must not strand a worker in recv_multipart
+                    # while the test cleans up the ZMQ context.
+                    sender.send_multipart(frames)
+                    worker.join(timeout=4)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(received, [frames, None])
+        self.assertIsNone(m._control_wakeup)
+        self.assertEqual((reader.fileno(), writer.fileno()), (-1, -1))
+
+    def test_no_wakeup_for_fixed_role_or_deferred_bootstrap(self):
+        m = self.manager
+        m.server_args.enable_pd_role_switch = False
+        self.assertIs(m._make_control_recv(), m.server_socket.recv_multipart)
+        self.assertIsNone(m._control_wakeup)
+
+        m.server_args.enable_pd_role_switch = True
+        m.deferred_bootstrap = object()
+        m._handle_bootstrap_message = MagicMock(return_value=True)
+        m.server_socket.recv_multipart.return_value = [b"bootstrap"]
+        recv = m._make_control_recv()
+        self.assertIsNone(recv())
+        m._handle_bootstrap_message.assert_called_once_with([b"bootstrap"])
+        self.assertIsNone(m._control_wakeup)
+
     def test_ordinary_teardown_keeps_cold_path(self):
         m = self.manager
         executor = MagicMock()
@@ -94,6 +166,9 @@ class TestRegistrationHandoff(unittest.TestCase):
     def test_worker_timeout_keeps_sockets_and_registration(self):
         m = self.manager
         release = threading.Event()
+        wakeup = m._control_wakeup = socket.socketpair()
+        for endpoint in wakeup:
+            self.addCleanup(endpoint.close)
         worker = threading.Thread(target=release.wait, daemon=True)
         m._handoff_timeout_s = 0.05
         m._worker_threads = [worker]
@@ -103,6 +178,9 @@ class TestRegistrationHandoff(unittest.TestCase):
             m.server_socket.close.assert_not_called()
             m._zmq_ctx.destroy.assert_not_called()
             self.assertTrue(worker.is_alive())
+            self.assertIs(m._control_wakeup, wakeup)
+            for endpoint in wakeup:
+                self.assertNotEqual(endpoint.fileno(), -1)
         finally:
             release.set()
             worker.join(timeout=2)

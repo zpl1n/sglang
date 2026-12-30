@@ -1898,7 +1898,9 @@ class CommonKVManager(BaseKVManager):
             return
         self._kv_replica_factor = info.required_dst_info_num
 
-    def _make_worker_recv(self, socket, timeout_ms: int = 500):
+    def _make_worker_recv(
+        self, socket, timeout_ms: int = 500, *, wake_fd: Optional[int] = None
+    ):
         """Build the blocking multipart recv used by a worker thread.
 
         Plain blocking recv unless role switching is enabled: teardown flips a
@@ -1920,9 +1922,19 @@ class CommonKVManager(BaseKVManager):
 
         poller = zmq.Poller()
         poller.register(socket, zmq.POLLIN)
+        if wake_fd is not None:
+            # A local teardown notification is not a multipart control message.
+            # Still process a concurrently readable message before exiting.
+            poller.register(wake_fd, zmq.POLLIN)
 
         def recv():
-            return socket.recv_multipart() if poller.poll(timeout_ms) else None
+            events = poller.poll(timeout_ms)
+            if wake_fd is None:
+                return socket.recv_multipart() if events else None
+            for source, mask in events:
+                if source is socket and mask & zmq.POLLIN:
+                    return socket.recv_multipart()
+            return None
 
         return recv
 

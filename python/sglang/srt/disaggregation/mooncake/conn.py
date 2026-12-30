@@ -4,6 +4,7 @@ import concurrent.futures
 import dataclasses
 import logging
 import os
+import socket
 import threading
 import time
 from collections import defaultdict
@@ -295,6 +296,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     # the registered pages, so never hand them off after a transport failure.
     _unsafe_handoff = False
     _handoff_timeout_s = 3.0
+    _control_wakeup: Optional[Tuple[socket.socket, socket.socket]] = None
 
     @pd_profile.timed("MooncakeKVManager.__init__")
     def __init__(
@@ -577,6 +579,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if any(not thread.is_alive() for thread in self._worker_threads):
                 raise RuntimeError("Mooncake worker exited before handoff")
         self._stopped = True
+        wakeup = self._control_wakeup
+        if wakeup is not None:
+            # The receiver owns the ZMQ socket. Wake its poller without
+            # closing that socket or injecting a message into the PD protocol.
+            try:
+                wakeup[1].sendall(b"\x00")
+            except OSError:
+                logger.warning("Control wakeup failed; waiting for the poll timeout")
         pd_profile.observe_engine(getattr(self, "engine", None), teardown=True)
 
         # Stop the failed-session probe loop (PREFILL role) if running.
@@ -632,6 +642,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             workers_alive |= alive
             if alive:
                 pd_profile.count("join_timeouts")
+        if wakeup is not None and not workers_alive:
+            for endpoint in wakeup:
+                endpoint.close()
+            self._control_wakeup = None
         if preserve_registration:
             if workers_alive:
                 raise RuntimeError("Mooncake worker drain timed out")
@@ -4378,6 +4392,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         else:
             logger.error("Dropping unexpected %s on a decode rank", type(body).__name__)
 
+    def _make_control_recv(self):
+        if (
+            self.deferred_bootstrap is not None
+            or not self.server_args.enable_pd_role_switch
+        ):
+            return self._make_worker_recv(self.server_socket)
+        # One control receiver per role. Keep the existing poll timeout as
+        # a fallback, with no extra wakeups on an idle deployment.
+        self._control_wakeup = socket.socketpair()
+        return self._make_worker_recv(
+            self.server_socket, wake_fd=self._control_wakeup[0].fileno()
+        )
+
     @pd_profile.timed("MooncakeKVManager.start_prefill_thread")
     def start_prefill_thread(self):
         """This thread recvs pre-alloc notification from the decode engine"""
@@ -4385,7 +4412,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         t = threading.Thread(
             target=self._serve_control_messages,
             args=(
-                self._make_worker_recv(self.server_socket),
+                self._make_control_recv(),
                 self._parse_prefill_inbound,
                 self._on_prefill_inbound,
             ),
@@ -4399,7 +4426,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         t = threading.Thread(
             target=self._serve_control_messages,
             args=(
-                self._make_worker_recv(self.server_socket),
+                self._make_control_recv(),
                 self._parse_decode_inbound,
                 self._on_decode_inbound,
             ),
