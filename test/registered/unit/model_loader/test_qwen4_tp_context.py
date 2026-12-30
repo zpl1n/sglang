@@ -1,10 +1,11 @@
 """CPU tests for the Qwen4 embedded TP2 placement, without creating an engine."""
 
+import os
 import sys
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import torch.distributed as dist
 
@@ -39,7 +40,7 @@ class BufferState:
 
 
 @contextmanager
-def engine(rank, *, reject_peer=False):
+def engine(rank, *, reject_peer=False, strided=False):
     # Exercise the real position derivations and config bags on a CPU host.
     # No device probing or checkpoint resolution is needed for the fixture.
     args = ServerArgs(model_path="dummy", device="npu", tp_size=4)
@@ -68,7 +69,7 @@ def engine(rank, *, reject_peer=False):
         _MOE_TP=tp,
         init_model_parallel_group=Mock(
             side_effect=lambda ranks, **kw: group(
-                ranks[rank // 2], rank, kw["local_rank"]
+                next(g for g in ranks if rank in g), rank, kw["local_rank"]
             )
         ),
     )
@@ -91,11 +92,12 @@ def engine(rank, *, reject_peer=False):
 
     def vote(out, local_error, *, group):
         assert group is world.cpu_group and rc.get_context() is context
-        out[rank] = local_error
+        out[:] = [local_error] * 4
         if reject_peer:
             out[(rank + 1) % 4] = "peer refused"
 
     with (
+        patch.dict(os.environ, SGLANG_QWEN4_PD_STRIDED="1" if strided else "0"),
         rc.use_context(context),
         patch.dict(sys.modules, modules),
         patch.object(dist, "all_gather_object", side_effect=vote),
@@ -112,6 +114,71 @@ def engine(rank, *, reject_peer=False):
 
 
 class TestEmbeddedTP2(unittest.TestCase):
+    def test_strided_and_adjacent_groups(self):
+        for strided in (False, True):
+            for rank in range(4):
+                exchanges = [object(), object()]
+                with (
+                    self.subTest(rank=rank, strided=strided),
+                    engine(rank, strided=strided) as scheduler,
+                    patch.object(dist, "new_group", side_effect=exchanges) as create,
+                ):
+                    binding = build_tp2_context(scheduler)
+                    replica, local = (
+                        (rank % 2, rank // 2) if strided else divmod(rank, 2)
+                    )
+                    self.assertEqual((binding.replica, binding.rank), (replica, local))
+                    if strided:
+                        self.assertEqual(
+                            create.call_args_list,
+                            [
+                                call(ranks=[0, 1], backend="hccl"),
+                                call(ranks=[2, 3], backend="hccl"),
+                            ],
+                        )
+                        self.assertIs(binding.exchange_group, exchanges[rank // 2])
+                    else:
+                        create.assert_not_called()
+                        self.assertIsNone(binding.exchange_group)
+                    with binding.activate():
+                        p = rc.get_parallel()
+                        self.assertEqual(
+                            (
+                                p.tp_rank,
+                                p.attn_tp_rank,
+                                p.moe_tp_rank,
+                                p.launch_world_rank,
+                            ),
+                            (local,) * 4,
+                        )
+                        self.assertEqual(rc.get_device().gpu_id, rank + 4)
+                        pairs = [[0, 2], [1, 3]] if strided else [[0, 1], [2, 3]]
+                        self.assertEqual(p.tp_group.ranks, pairs[replica])
+                        for g in (p.world_group, p.attn_tp_group, p.moe_tp_group):
+                            self.assertIs(g, p.tp_group)
+                        self.assertIs(
+                            scheduler.attention.ATTN_TP_CONTEXT, binding._attention
+                        )
+                    self.assertIs(rc.get_context(), scheduler.context)
+                    self.assertIs(
+                        scheduler.attention.ATTN_TP_CONTEXT, scheduler.original
+                    )
+
+    def test_mismatched_partition_fails_before_group_creation(self):
+        def disagree(out, vote, *, group):
+            out[:] = [vote] * 4
+            out[1] = (None, ((0, 1), (2, 3)))
+
+        with (
+            engine(3, strided=True) as scheduler,
+            patch.object(dist, "all_gather_object", side_effect=disagree),
+            patch.object(dist, "new_group") as create,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "preflight failed"):
+                build_tp2_context(scheduler)
+            scheduler.ps.init_model_parallel_group.assert_not_called()
+            create.assert_not_called()
+
     def test_placement_and_reentry(self):
         for rank in range(4):
             with self.subTest(rank=rank), engine(rank) as scheduler:

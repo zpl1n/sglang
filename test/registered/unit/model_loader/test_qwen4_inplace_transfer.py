@@ -216,6 +216,52 @@ def _exercise(rank):
             run(2, verify_reference=True)
         case.assertTrue(same_bits(tp4.model.norm.weight, before))
 
+    _exercise_strided(rank)
+
+
+@torch.no_grad()
+def _exercise_strided(rank):
+    from sglang.srt.weight_sync.qwen4_strided import StridedTransfer
+
+    groups = [dist.new_group(ranks) for ranks in ([0, 1], [2, 3])]
+    tp4 = TinyModel(4, rank)
+    tp2 = TinyModel(2, rank // 2)
+    original = {name: p.clone() for name, p in _parameters(tp4).items()}
+    expected = {name: p.clone() for name, p in _parameters(tp2).items()}
+    for p in _parameters(tp2).values():
+        p.zero_()
+    plan = StridedTransfer(
+        tp4,
+        tp2,
+        rank=rank,
+        group=dist.group.WORLD,
+        exchange_group=groups[rank // 2],
+        bucket_bytes=512,
+    )
+    check = unittest.TestCase()
+    with check.assertRaisesRegex(RuntimeError, "verified"):
+        plan.run(4, False)
+    for verify in [True, False, False, True]:
+        out = plan.run(4, verify)
+        check.assertGreater(out["gather_calls"], 2)
+        check.assertEqual(out["target_rank"], rank // 2)
+        for name, p in _parameters(tp2).items():
+            check.assertTrue(same_bits(p, expected[name]), name)
+        if not verify:
+            # A no-op would pass an unchanged fixed-weight round trip.
+            for p in _parameters(tp4).values():
+                p.zero_()
+        restored = plan.run(2, verify)
+        check.assertEqual(restored["gather_calls"], 0)
+        check.assertEqual(restored["wire_bytes"], 0)
+        for name, p in _parameters(tp4).items():
+            check.assertTrue(same_bits(p, original[name]), name)
+    plan.run(4, True)
+    if rank == 1:
+        tp2.model.qkv_proj.weight[0, 0].add_(1)
+    with check.assertRaisesRegex(RuntimeError, "audit comparison"):
+        plan.run(2, True)
+
 
 def _worker(rank, url):
     torch.set_num_threads(1)
@@ -272,6 +318,33 @@ class TestInplaceTransfer(unittest.TestCase):
             for check in checks.call_args_list:
                 for t in check.args:
                     self.assertNotIn(t.untyped_storage().data_ptr(), storage)
+
+    def test_pipeline_fences_after_next_submit_and_drains(self):
+        from sglang.srt.weight_sync import qwen4_strided as s
+
+        events = []
+        batches = []
+        for i in range(5):
+            buf = torch.zeros(2, dtype=torch.int32)
+            batches.append(s._Batch(buf, buf.clone(), [], [], buf.nbytes))
+
+        def enqueue(out, src, *, group, async_op):
+            self.assertTrue(async_op)
+            i = next(k for k, b in enumerate(batches) if b.send is src)
+            events.append(("send", i))
+
+            class Work:
+                def wait(self):
+                    events.append(("wait", i))
+
+            return Work()
+
+        with patch.object(s.dist, "all_gather_into_tensor", side_effect=enqueue):
+            s._pipeline(batches, None)
+        expected = [("send", 0)]
+        for i in range(1, len(batches)):
+            expected.extend([("send", i), ("wait", i - 1)])
+        self.assertEqual(events, expected + [("wait", 4)])
 
     def test_invalid_target_layout(self):
         source, target = TinyModel(4, 0), TinyModel(2, 0)

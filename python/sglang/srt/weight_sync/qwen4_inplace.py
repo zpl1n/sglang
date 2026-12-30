@@ -133,6 +133,7 @@ class InplaceTP:
     pd_sequence: int = -1
     pd_kind: str = ""
     transport: Any = None
+    strided: Any = None
 
     def run(self, manager, parallel, params, gather):
         if self.failed:
@@ -158,6 +159,11 @@ class InplaceTP:
                     )
             elif self.pd_sequence >= 0:
                 raise ValueError("Cannot mix standalone and paired PD operations")
+            if (
+                params["action"] == "roundtrip"
+                and getattr(self.binding, "exchange_group", None) is not None
+            ):
+                raise ValueError("Strided subgroups require the paired PD driver")
             return self.tp2 is not None
 
         readiness = _phase("preflight", validate, gather)
@@ -197,6 +203,18 @@ class InplaceTP:
                 self.transport = make_transport(root, slot, rank, primary.gpu_id)
             _sync()
 
+        def prepare_plan():
+            from .qwen4_strided import StridedTransfer
+
+            self.strided = StridedTransfer(
+                primary.model,
+                self.tp2.model,
+                rank=rank,
+                group=parallel.tp_group.device_group,
+                exchange_group=self.binding.exchange_group,
+            )
+            _sync()
+
         def drain():
             if not manager.flush_cache():
                 raise RuntimeError("Could not drain the primary cache")
@@ -214,6 +232,10 @@ class InplaceTP:
             )
 
         def transfer():
+            if self.strided is not None:
+                stats = self.strided.run(8 // target, verify)
+                _sync()
+                return stats
             src, dst = (
                 (primary.model, self.tp2.model)
                 if target == 2
@@ -238,7 +260,9 @@ class InplaceTP:
                 return
             import hashlib
 
-            record = json.dumps([seq, kind, version, target, ids]).encode()
+            record = json.dumps(
+                [seq, kind, version, target, self.strided is not None, ids]
+            ).encode()
             key = hashlib.sha256(record).hexdigest()
             (root / f"ready-{slot}-{seq}-{key}").touch(exist_ok=False)
             deadline = time.monotonic() + 180
@@ -250,7 +274,7 @@ class InplaceTP:
         def serve():
             # Split one of the pairs in the opposite direction so two cards
             # on each engine change both the role and the shard layout.
-            prefill = (slot == "regular") == (target == 4 or rank >= 2)
+            prefill = (slot == "regular") == (target == 4 or self.binding.replica == 1)
             runner = self.tp2.runner if target == 2 else primary
             # Only the untimed acceptance probes copy state back to the host.
             self.transport._checksum = verify or seq == 0
@@ -274,6 +298,8 @@ class InplaceTP:
             _phase("drain", drain, gather)
             if seq == 0:
                 _phase("register", prepare_endpoint, gather)
+                if self.binding.exchange_group is not None:
+                    _phase("transfer_plan", prepare_plan, gather)
             participants = _phase("storage", participant, gather)
             weights = _phase("weights", transfer, gather) if seq else []
             scheduler.feed_watchdog()

@@ -17,6 +17,7 @@ import torch
 from ..disaggregation.qwen4_handoff import _digest, _publish
 from ..disaggregation.qwen4_state import export_qwen4_state, import_qwen4_state
 from ..disaggregation.qwen4_transfer import Qwen4Transfer
+from .qwen4_tp_context import _partitions
 from .qwen4_tp_runner import _forward, _prompt_batch
 
 _TIMEOUT_S = 180.0
@@ -127,10 +128,18 @@ def run_pd(
 
     _check_root(root, rank)
     parallel = get_parallel()
+    # The endpoint is keyed by physical rank. Only the model subgroup
+    # changes when using strided TP2 replicas.
+    expected = (
+        tuple(range(4))
+        if tp == 4
+        else next(ranks for ranks in _partitions() if rank in ranks)
+    )
     if (
         tp not in (2, 4)
         or parallel.tp_size != tp
-        or parallel.tp_rank != rank % tp
+        or tuple(parallel.tp_group.ranks) != expected
+        or parallel.tp_rank != expected.index(rank)
         or transport.rank != rank % 2
         or type(sequence) is not int
         or sequence < 0

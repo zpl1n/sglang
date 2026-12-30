@@ -7,6 +7,7 @@ replaced. Cross-replica RPC acknowledgements belong outside activate().
 
 from __future__ import annotations
 
+import os
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -20,6 +21,13 @@ if TYPE_CHECKING:
 # use_context changes process globals. Even separate bindings must not overlap.
 _scope = Lock()
 _PARTITIONS = ((0, 1), (2, 3))
+_STRIDED = ((0, 2), (1, 3))
+
+
+def _partitions():
+    # Adjacent TP4 ranks contribute the two halves of one TP2 shard.
+    # With strided replicas each TP4 rank can restore from local storage.
+    return _STRIDED if os.getenv("SGLANG_QWEN4_PD_STRIDED") == "1" else _PARTITIONS
 
 
 def _tp2_args(primary):
@@ -97,6 +105,7 @@ class TP2Binding:
     replica: int
     _owner: RuntimeContext
     _attention: object
+    exchange_group: object | None = None
     _dp: tuple = (0, 0, False, None, None)
 
     @contextmanager
@@ -134,7 +143,7 @@ class TP2Binding:
             _scope.release()
 
 
-def _prepare(scheduler):
+def _prepare(scheduler, partitions):
     from sglang.srt import runtime_context as runtime
 
     owner = runtime.assert_published(scheduler.server_args, role="scheduler")
@@ -159,7 +168,8 @@ def _prepare(scheduler):
     ):
         raise ValueError("Expected a single-node pure TP4 NPU engine")
 
-    replica, rank = divmod(p.tp_rank, 2)
+    replica = next(i for i, ranks in enumerate(partitions) if p.tp_rank in ranks)
+    rank = partitions[replica].index(p.tp_rank)
     args = _tp2_args(scheduler.server_args)
     context = runtime.create_context(
         args,
@@ -192,21 +202,22 @@ def build_tp2_context(scheduler) -> TP2Binding:
     if world.world_size != 4 or world.cpu_group is None:
         raise ValueError("TP2 creation requires the original TP4 control group")
     # No rank can enter new_group while another rejects its local configuration.
+    partitions = _partitions()
     error = None
     try:
-        binding = _prepare(scheduler)
+        binding = _prepare(scheduler, partitions)
         binding._attention = AttnTpContext()
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
-    errors = [None] * 4
-    dist.all_gather_object(errors, error, group=world.cpu_group)
-    if any(errors):
-        raise RuntimeError(f"TP2 preflight failed: {errors}")
+    votes = [None] * 4
+    dist.all_gather_object(votes, (error, partitions), group=world.cpu_group)
+    if any(vote != (None, partitions) for vote in votes):
+        raise RuntimeError(f"TP2 preflight failed: {votes}")
 
     # GroupCoordinator constructs both HCCL and Gloo for each partition in
     # the same order on all ranks. Device indices are not subgroup ranks.
     group = ps.init_model_parallel_group(
-        [list(ranks) for ranks in _PARTITIONS],
+        [list(ranks) for ranks in partitions],
         local_rank=world.local_rank,
         backend="hccl",
         group_name="qwen4_tp2",
@@ -214,12 +225,21 @@ def build_tp2_context(scheduler) -> TP2Binding:
         use_custom_allreduce=False,
     )
     if (
-        tuple(group.ranks) != _PARTITIONS[binding.replica]
+        tuple(group.ranks) != partitions[binding.replica]
         or group.rank_in_group != binding.rank
         or group.cpu_group is None
         or group.device_group is None
     ):
         raise RuntimeError("Invalid TP2 process group")
+    if partitions == _STRIDED:
+        # All four workers call new_group in identical order, including
+        # nonmembers. Retain only the local pair for the weight exchange.
+        for pair in _PARTITIONS:
+            exchange = dist.new_group(ranks=list(pair), backend="hccl")
+            if world.rank_in_group in pair:
+                binding.exchange_group = exchange
+        if binding.exchange_group is None:
+            raise RuntimeError("Missing TP4 shard exchange group")
     binding.context.parallel.override_permanently(
         world_group=group,
         tp_group=group,
