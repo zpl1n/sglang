@@ -807,12 +807,16 @@ async def ready() -> Response:
 
 @app.get("/health")
 @app.get("/health_generate")
-async def health_generate(request: Request) -> Response:
+async def health_generate(request: Request, wait_for_probe: bool = False) -> Response:
     """
     Check the health of the inference server by sending a special request to generate one token.
 
     If the server is running something, this request will be ignored, so it creates zero overhead.
     If the server is not running anything, this request will be run, so we know whether the server is healthy.
+
+    After draining a PD deployment, wait_for_probe requires this probe's own
+    terminal response. Busy schedulers may acknowledge probes without running
+    them, so routine liveness checks should keep the default behavior.
     """
 
     if _global_state.tokenizer_manager.gracefully_exit:
@@ -827,10 +831,11 @@ async def health_generate(request: Request) -> Response:
         "/health",
         "/health_generate",
     ):
-        return Response(status_code=200)
+        return Response(status_code=503 if wait_for_probe else 200)
 
     if (
-        not envs.SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION.get()
+        not wait_for_probe
+        and not envs.SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION.get()
         and request.url.path == "/health"
     ):
         return Response(status_code=200)
@@ -855,8 +860,32 @@ async def health_generate(request: Request) -> Response:
         )
 
     async def gen():
-        async for _ in _global_state.tokenizer_manager.generate_request(gri, request):
-            break
+        async for result in _global_state.tokenizer_manager.generate_request(gri, request):
+            return result
+
+    if wait_for_probe:
+        # An unrelated scheduler message can advance last_receive_tstamp. Wait
+        # directly on this RID instead of polling the shared heartbeat.
+        manager = _global_state.tokenizer_manager
+        try:
+            result = await asyncio.wait_for(gen(), timeout=HEALTH_CHECK_TIMEOUT)
+            meta = (result or {}).get("meta_info") or {}
+            reason = meta.get("finish_reason") or {}
+            if (
+                reason.get("type") not in ("stop", "length")
+                or meta.get("id") != rid
+                or manager.gracefully_exit
+            ):
+                return Response(status_code=503)
+            return Response(status_code=200)
+        except asyncio.TimeoutError:
+            logger.warning("Timed out waiting for a completed health probe")
+            return Response(status_code=503)
+        except Exception:
+            logger.exception("Health probe generation failed")
+            return Response(status_code=503)
+        finally:
+            manager.finish_health_check(rid)
 
     task = asyncio.create_task(gen())
 
