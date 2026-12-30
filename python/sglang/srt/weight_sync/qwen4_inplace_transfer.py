@@ -19,7 +19,8 @@ from .qwen4_reshard import _layout, same_bits
 from .qwen4_snapshot import _config, _parameters, _refresh
 
 # At most one send buffer and four receives, including for the PLE tables.
-_CHUNK_BYTES = 16 * 1024**2
+_CHUNK_BYTES = 128 * 1024**2
+_WIRE_ALIGNMENT = 512
 _DTYPES = (torch.bfloat16, torch.float32, torch.int32, torch.int64)
 
 
@@ -132,6 +133,56 @@ def _plan(source_model, target_model, source_tp, rank, device):
     return plan, (config, specs), sum(p.nbytes for p in target.values())
 
 
+def _aligned(nbytes):
+    return (nbytes + _WIRE_ALIGNMENT - 1) // _WIRE_ALIGNMENT * _WIRE_ALIGNMENT
+
+
+def _buckets(plan, bucket_bytes):
+    """Coalesce compatible pieces in a deterministic, rank-independent order.
+
+    Grouping by replication allows one source check per packed buffer, even
+    when the original parameter contains both replicated and sharded slices.
+    Keeping one dtype per bucket avoids alignment padding and its undefined bits.
+    """
+    groups = {}
+    for name, segments in plan:
+        for copies, send, writes in segments:
+            groups.setdefault((copies, send[0].dtype), []).append((name, send, writes))
+
+    for (copies, dtype), segments in groups.items():
+        count, pieces = 0, []
+        for name, send, writes in segments:
+            first = send[0]
+            limit = bucket_bytes // first.element_size()
+            for index in _slices(first.shape, limit // len(send)):
+                parts = [s[index] for s in send]
+                length = parts[0].numel() * len(parts)
+                if count + length > limit:
+                    yield copies, dtype, count, pieces
+                    count, pieces = 0, []
+                outputs = [(r, p, dst[index]) for r, p, dst in writes]
+                pieces.append((name, count, length, parts, outputs))
+                count += length
+        if pieces:
+            yield copies, dtype, count, pieces
+
+
+def _pack(outgoing, pieces):
+    for _, offset, length, parts, _ in pieces:
+        packed = outgoing.narrow(0, offset, length).view(len(parts), *parts[0].shape)
+        for i, part in enumerate(parts):
+            packed[i].copy_(part)
+
+
+def _destinations(gathered, pieces):
+    for name, offset, length, parts, outputs in pieces:
+        # Keep each rank's stride. Reshaping across ranks would materialize
+        # an extra contiguous copy of a non-contiguous slice on the NPU.
+        for rank, part, target in outputs:
+            values = gathered[rank].narrow(0, offset, length)
+            yield name, target, values.view(len(parts), *target.shape)[part]
+
+
 def _check_replicas(gathered, source_tp, copies, name):
     for r in range(4):
         owner = (r % source_tp) // copies * copies
@@ -149,13 +200,16 @@ def transfer_weights(
     group,
     verify=True,
     verify_reference=False,
+    bucket_bytes=None,
 ):
     """Collectively write directly into a second model on each physical device.
 
     verify checks the bytes read back from each destination. verify_reference
     additionally checks the existing destination *before* overwriting each tile,
     for round trips back to an unchanged reference. Neither option disables
-    mandatory source replica checks. Gloo is supported for CPU testing.
+    mandatory, bucket-level source replica checks. For the fast path use
+    verify=False and verify_reference=False. The scratch allocation is five
+    times the aligned bucket capacity. Gloo is supported for CPU testing.
     """
     start = time.perf_counter()
     if dist.get_world_size(group) != 4:
@@ -175,47 +229,53 @@ def transfer_weights(
             raise ValueError("Physical rank must match the TP4 group rank")
         if type(verify) is not bool or type(verify_reference) is not bool:
             raise ValueError("Verification options must be boolean")
+        if bucket_bytes is None:
+            bucket_bytes = _CHUNK_BYTES
+        if type(bucket_bytes) is not int or bucket_bytes < 16 or bucket_bytes % 8:
+            raise ValueError("Expected a bucket size >= 16 bytes aligned to 8 bytes")
         plan, specs, nbytes = _plan(source_model, target_model, source_tp, rank, device)
+        buckets = list(_buckets(plan, bucket_bytes))
         # Every worker must use the same sequence of collective sizes and checks.
-        manifest = (source_tp, verify, verify_reference, _CHUNK_BYTES, specs)
+        manifest = (source_tp, verify, verify_reference, bucket_bytes, specs)
         digest = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).digest()
         local = torch.tensor(list(digest), dtype=torch.int32, device=device)
         all_digests = torch.empty(4 * local.numel(), dtype=local.dtype, device=device)
-        workspace = torch.empty(5 * _CHUNK_BYTES, dtype=torch.uint8, device=device)
+        capacity = _aligned(bucket_bytes)
+        workspace = torch.empty(5 * capacity, dtype=torch.uint8, device=device)
     dist.all_gather_into_tensor(all_digests, local, group=group)
     if not all(torch.equal(local, d) for d in all_digests.chunk(4)):
         raise ValueError("Inconsistent Qwen4 transfer plans across TP4 ranks")
 
-    calls = 0
-    for name, segments in plan:
-        for copies, send, writes in segments:
-            first = send[0]
-            limit = _CHUNK_BYTES // (len(send) * first.element_size())
-            for index in _slices(first.shape, limit):
-                with _coordinated(group, flag, f"packing {name}"):
-                    shape = first[index].shape
-                    size = math.prod(shape) * len(send) * first.element_size()
-                    outgoing = workspace[:size].view(first.dtype)
-                    incoming = workspace[_CHUNK_BYTES : _CHUNK_BYTES + 4 * size].view(
-                        first.dtype
-                    )
-                    for part, view in zip(
-                        outgoing.view(len(send), *shape), send, strict=True
-                    ):
-                        part.copy_(view[index])
-                dist.all_gather_into_tensor(incoming, outgoing, group=group)
-                calls += 1
-                with _coordinated(group, flag, f"checking {name}"):
-                    gathered = incoming.view(4, len(send), *shape)
-                    _check_replicas(gathered, source_tp, copies, name)
-                    pairs = [(dst[index], gathered[r, p]) for r, p, dst in writes]
-                    if verify_reference and not all(same_bits(a, b) for a, b in pairs):
-                        raise ValueError("reference mismatch")
-                with _coordinated(group, flag, f"writing {name}"):
-                    for dst, data in pairs:
-                        dst.copy_(data)
-                        if verify and not same_bits(dst, data):
-                            raise ValueError("target readback mismatch")
+    calls = payload = wire_bytes = 0
+    for copies, dtype, count, pieces in buckets:
+        label = pieces[0][0]
+        with _coordinated(group, flag, f"packing bucket starting at {label}"):
+            outgoing = workspace[:capacity].view(dtype)[:count]
+            _pack(outgoing, pieces)
+            # Use one aligned byte stride per sender, including the final
+            # short bucket. HCCL transports the bits without dtype conversion.
+            stride = _aligned(outgoing.nbytes)
+            if stride > outgoing.nbytes:
+                workspace[outgoing.nbytes : stride].zero_()
+            send = workspace[:stride].view(torch.int32)
+            recv = workspace[capacity : capacity + 4 * stride].view(torch.int32)
+            gathered = recv.view(4, -1).view(dtype)[:, :count]
+        dist.all_gather_into_tensor(recv, send, group=group)
+        calls += 1
+        payload += outgoing.nbytes
+        wire_bytes += stride
+        if source_tp == 2 or copies > 1 or verify_reference:
+            with _coordinated(group, flag, f"checking bucket starting at {label}"):
+                _check_replicas(gathered, source_tp, copies, label)
+                if verify_reference:
+                    for name, dst, data in _destinations(gathered, pieces):
+                        if not same_bits(dst, data):
+                            raise ValueError(f"{name}: reference mismatch")
+        with _coordinated(group, flag, f"writing bucket starting at {label}"):
+            for name, dst, data in _destinations(gathered, pieces):
+                dst.copy_(data)
+                if verify and not same_bits(dst, data):
+                    raise ValueError(f"{name}: target readback mismatch")
 
     with _coordinated(group, flag, "refresh"):
         _refresh(target_model)
@@ -226,6 +286,9 @@ def transfer_weights(
         "param_count": len(plan),
         "bytes_written": nbytes,
         "gather_calls": calls,
+        "gather_bytes": payload,
+        "wire_bytes": wire_bytes,
+        "bucket_bytes": bucket_bytes,
         "verify": verify,
         "verify_reference": verify_reference,
         "elapsed_s": time.perf_counter() - start,

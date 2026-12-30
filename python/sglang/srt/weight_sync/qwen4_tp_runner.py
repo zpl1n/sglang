@@ -100,6 +100,11 @@ class _TP2Runner:
         self._context = context
 
     @property
+    def runner(self):
+        """Raw runner for an exclusive PD step inside the active TP2 binding."""
+        return self._runner
+
+    @property
     def model(self):
         return self._runner.model
 

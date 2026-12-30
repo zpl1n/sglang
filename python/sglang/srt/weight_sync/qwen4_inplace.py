@@ -75,7 +75,19 @@ def _check_request(manager, parallel, params):
     action = params.get("action")
     if action == "prepare" and set(params) == {"action"}:
         return None
-    if action != "roundtrip" or set(params) != {"action", "input_ids"}:
+    if action == "pd":
+        if set(params) != {"action", "input_ids", "sequence", "kind"}:
+            raise ValueError("Expected one exclusive PD step")
+        if (
+            os.getenv("SGLANG_QWEN4_PD_SIDE") not in ("regular", "fast")
+            or not os.getenv("SGLANG_QWEN4_PD_ROOT")
+            or not os.getenv("SGLANG_QWEN4_PD_VERSION")
+            or type(params["sequence"]) is not int
+            or params["sequence"] < 0
+            or params["kind"] not in ("baseline", "verify", "warmup", "timed")
+        ):
+            raise ValueError("Invalid paired PD configuration")
+    elif action != "roundtrip" or set(params) != {"action", "input_ids"}:
         raise ValueError("Expected prepare or roundtrip with input_ids")
     if not isinstance(params["input_ids"], str) or len(params["input_ids"]) > 32768:
         raise ValueError("Expected a token ID JSON string")
@@ -118,6 +130,9 @@ class InplaceTP:
     storage: Any = None
     failed: bool = False
     rounds: int = 0
+    pd_sequence: int = -1
+    pd_kind: str = ""
+    transport: Any = None
 
     def run(self, manager, parallel, params, gather):
         if self.failed:
@@ -129,18 +144,154 @@ class InplaceTP:
         def validate():
             nonlocal ids
             ids = _check_request(manager, parallel, params)
+            if params["action"] == "pd":
+                seq = params["sequence"]
+                kind = params["kind"]
+                if (
+                    seq != self.pd_sequence + 1
+                    or (seq == 0) != (kind == "baseline")
+                    or (seq in (1, 2) and kind != "verify")
+                    or (seq > 0 and seq % 2 == 0 and kind != self.pd_kind)
+                ):
+                    raise ValueError(
+                        "Expected baseline then verified, ordered PD round trips"
+                    )
+            elif self.pd_sequence >= 0:
+                raise ValueError("Cannot mix standalone and paired PD operations")
             return self.tp2 is not None
 
         readiness = _phase("preflight", validate, gather)
         if any(r["result"] != readiness[0]["result"] for r in readiness):
             raise RuntimeError("Inconsistent TP preparation across ranks")
-        if params["action"] == "roundtrip" and self.tp2 is None:
+        if params["action"] in ("roundtrip", "pd") and self.tp2 is None:
             raise RuntimeError("Call prepare once before timing TP changes")
         try:
+            if params["action"] == "pd":
+                return self._pd_request(manager, parallel, params, ids, gather)
             return self._run(manager, parallel, ids, gather)
         except Exception:
             # A partial copy must never be acknowledged as a usable version.
             self.failed = True
+            raise
+
+    def _pd_request(self, manager, parallel, params, ids, gather):
+        from contextlib import nullcontext
+        from pathlib import Path
+
+        from .qwen4_pd_forward import make_transport, run_pd
+
+        scheduler = manager.scheduler
+        primary = manager.tp_worker.model_runner
+        rank = parallel.tp_rank
+        seq = params["sequence"]
+        kind = params["kind"]
+        target = 2 if seq % 2 else 4
+        verify = kind == "verify"
+        slot = os.environ["SGLANG_QWEN4_PD_SIDE"]
+        root = Path(os.environ["SGLANG_QWEN4_PD_ROOT"])
+        peer = "fast" if slot == "regular" else "regular"
+        version = os.environ["SGLANG_QWEN4_PD_VERSION"]
+
+        def prepare_endpoint():
+            if self.transport is None:
+                self.transport = make_transport(root, slot, rank, primary.gpu_id)
+            _sync()
+
+        def drain():
+            if not manager.flush_cache():
+                raise RuntimeError("Could not drain the primary cache")
+            _sync()
+
+        def participant():
+            if verify or seq == 0:
+                if self.storage != (_storage(primary.model), _storage(self.tp2.model)):
+                    raise RuntimeError("Resident storage changed")
+            return dict(
+                pid=os.getpid(),
+                rank=rank,
+                replica=self.binding.replica,
+                local_rank=self.binding.rank,
+            )
+
+        def transfer():
+            src, dst = (
+                (primary.model, self.tp2.model)
+                if target == 2
+                else (self.tp2.model, primary.model)
+            )
+            stats = _transfer(
+                src,
+                dst,
+                source_tp=8 // target,
+                rank=rank,
+                group=parallel.tp_group.device_group,
+                verify=verify,
+                verify_reference=verify and target == 4,
+            )
+            _sync()
+            return stats
+
+        def rendezvous():
+            # Both TP groups must commit before the first request. Match the
+            # prompt and version as well, even across independent Engines.
+            if rank != 0:
+                return
+            import hashlib
+
+            record = json.dumps([seq, kind, version, target, ids]).encode()
+            key = hashlib.sha256(record).hexdigest()
+            (root / f"ready-{slot}-{seq}-{key}").touch(exist_ok=False)
+            deadline = time.monotonic() + 180
+            while not (root / f"ready-{peer}-{seq}-{key}").is_file():
+                if (root / "failed").exists() or time.monotonic() > deadline:
+                    raise RuntimeError("PD peer failed to acknowledge the same layout")
+                time.sleep(0.002)
+
+        def serve():
+            # Split one of the pairs in the opposite direction so two cards
+            # on each engine change both the role and the shard layout.
+            prefill = (slot == "regular") == (target == 4 or rank >= 2)
+            runner = self.tp2.runner if target == 2 else primary
+            # Only the untimed acceptance probes copy state back to the host.
+            self.transport._checksum = verify or seq == 0
+            with self.binding.activate() if target == 2 else nullcontext():
+                result = run_pd(
+                    runner,
+                    ids,
+                    self.transport,
+                    root=root,
+                    sequence=seq,
+                    rank=rank,
+                    tp=target,
+                    prefill=prefill,
+                    version=version,
+                )
+                _sync()
+            return result
+
+        try:
+            scheduler.feed_watchdog()
+            _phase("drain", drain, gather)
+            if seq == 0:
+                _phase("register", prepare_endpoint, gather)
+            participants = _phase("storage", participant, gather)
+            weights = _phase("weights", transfer, gather) if seq else []
+            scheduler.feed_watchdog()
+            _phase("commit", rendezvous, gather)
+            response = _phase("pd", serve, gather)
+            if verify:
+                _phase("validate_storage", participant, gather)
+            self.pd_sequence = seq
+            self.pd_kind = kind
+            return dict(
+                sequence=seq,
+                tp=target,
+                participants=participants,
+                transfer=weights,
+                pd=response,
+            )
+        except Exception:
+            (root / "failed").touch()
             raise
 
     def _run(self, manager, parallel, ids, gather):

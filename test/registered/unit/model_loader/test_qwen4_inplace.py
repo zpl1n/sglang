@@ -149,3 +149,30 @@ class TestInplaceTP(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "invalidate"):
             self.rpc("prepare")
         self.build.assert_not_called()
+
+    def test_pd_cannot_skip_validation_or_interleave_layouts(self):
+        self.rpc("prepare")
+        with patch.dict(
+            os.environ,
+            SGLANG_QWEN4_PD_SIDE="regular",
+            SGLANG_QWEN4_PD_ROOT="root",
+            SGLANG_QWEN4_PD_VERSION="0",
+        ):
+            for sequence, kind in [
+                (0, "timed"),
+                (1, "verify"),
+                (0, "unknown"),
+                (-1, "verify"),
+            ]:
+                with self.assertRaises(RuntimeError):
+                    self.rpc("pd", sequence=sequence, kind=kind, input_ids="[1,2,3]")
+            self.state.pd_sequence = 0
+            with self.assertRaisesRegex(RuntimeError, "verified"):
+                self.rpc("pd", sequence=1, kind="timed", input_ids="[1]")
+            with self.assertRaisesRegex(RuntimeError, "mix"):
+                self.rpc()
+            self.state.pd_sequence = 1
+            self.state.pd_kind = "verify"
+            with self.assertRaisesRegex(RuntimeError, "verified"):
+                self.rpc("pd", sequence=2, kind="warmup", input_ids="[1]")
+            self.transfer.assert_not_called()

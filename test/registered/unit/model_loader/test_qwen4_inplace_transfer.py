@@ -118,6 +118,46 @@ def _exercise(rank):
             **kwargs,
         )
 
+    # The entire tiny model fits in one bucket per (replication, dtype).
+    # Compare against an independently sharded target, including noncontiguous
+    # projections, GQA, fused expert weights and mixed-dtype PLE buffers.
+    def fused(tp):
+        src, dst = (tp4, tp2) if tp == 4 else (tp2, tp4)
+        pieces, _, _ = transfer._plan(src, dst, tp, rank, torch.device("cpu"))
+        keys = {
+            (copies, send[0].dtype)
+            for _, segments in pieces
+            for copies, send, _ in segments
+        }
+        out = run(tp, verify=False, bucket_bytes=8192)
+        case.assertEqual(out["gather_calls"], len(keys))
+        case.assertLess(out["gather_calls"], out["param_count"])
+        case.assertEqual(
+            out["gather_bytes"], sum(p.nbytes for p in _parameters(src).values())
+        )
+        case.assertEqual(out["wire_bytes"] % transfer._WIRE_ALIGNMENT, 0)
+        case.assertGreaterEqual(out["wire_bytes"], out["gather_bytes"])
+        case.assertLess(
+            out["wire_bytes"] - out["gather_bytes"],
+            len(keys) * transfer._WIRE_ALIGNMENT,
+        )
+
+    fused(4)
+    for name, value in _parameters(expected).items():
+        case.assertTrue(same_bits(_parameters(tp2)[name], value), name)
+    original = {k: p.clone() for k, p in _parameters(tp4).items()}
+    for param in _parameters(tp4).values():
+        param.zero_()
+    fused(2)
+    for name, value in original.items():
+        case.assertTrue(same_bits(_parameters(tp4)[name], value), name)
+    with case.assertRaisesRegex(ValueError, "plans"):
+        run(bucket_bytes=8192 if rank == 0 else 4096)
+    with case.assertRaisesRegex(RuntimeError, "preflight"):
+        run(bucket_bytes=15)
+    for tensor in _parameters(tp2).values():
+        tensor.zero_()
+
     with patch.object(transfer, "_CHUNK_BYTES", 256):
         result = run()
         json.dumps(result)
@@ -189,6 +229,50 @@ def _worker(rank, url):
 
 
 class TestInplaceTransfer(unittest.TestCase):
+    def test_fast_path_collectives_and_checks(self):
+        source, target = TinyModel(4, 0), TinyModel(2, 0)
+        storage = {
+            t.untyped_storage().data_ptr()
+            for model in (source, target)
+            for t in _parameters(model).values()
+        }
+
+        # Mirror the local payload into all slots to exercise real packing,
+        # padding and scatter without requiring a Gloo transport.
+        def mirror(out, data, group):
+            out.view(4, -1).copy_(data)
+
+        with (
+            patch.object(transfer, "dist") as pg,
+            patch.object(transfer, "same_bits", wraps=same_bits) as checks,
+        ):
+            pg.get_world_size.return_value = 4
+            pg.get_rank.return_value = 0
+            pg.get_backend.return_value = "gloo"
+            pg.all_gather_into_tensor.side_effect = mirror
+            stats = transfer.transfer_weights(
+                source,
+                target,
+                source_tp=4,
+                rank=0,
+                group=None,
+                verify=False,
+                bucket_bytes=8192,
+            )
+            # The first AllGather only checks that the plans agree.
+            payloads = [c.args[1] for c in pg.all_gather_into_tensor.call_args_list[1:]]
+            self.assertEqual(len(payloads), stats["gather_calls"])
+            self.assertLess(len(payloads), stats["param_count"])
+            self.assertEqual(sum(t.nbytes for t in payloads), stats["wire_bytes"])
+            self.assertTrue(all(t.nbytes % 512 == 0 for t in payloads))
+            self.assertEqual(len({t.data_ptr() for t in payloads}), 1)
+            # Only packed source replicas are compared. Neither model's
+            # individual parameters participate in a performance-mode check.
+            self.assertTrue(checks.called)
+            for check in checks.call_args_list:
+                for t in check.args:
+                    self.assertNotIn(t.untyped_storage().data_ptr(), storage)
+
     def test_invalid_target_layout(self):
         source, target = TinyModel(4, 0), TinyModel(2, 0)
         target.model.o_proj.weight = nn.Parameter(_sample(4, 5))
