@@ -33,6 +33,24 @@ class TestQwen4TPTrace(unittest.TestCase):
         self.trace.start(self.runner, SimpleNamespace(input_ids=None), label)
         self.trace.enter(0, {"hidden_states": torch.ones(1, 2)})
 
+    def test_attention_method_uses_projection_hooks(self):
+        layer = torch.nn.Module()
+        layer.self_attention = lambda **kwargs: None
+        layer.ple = None
+        layer.mlp = torch.nn.Identity()
+        layer.attn_hyper_connection = Mock()
+        layer.mlp_hyper_connection = Mock()
+        layer.qkv_proj = torch.nn.Identity()
+        layer.o_proj = torch.nn.Identity()
+        model = SimpleNamespace(embed_tokens=torch.nn.Identity(), layers=[layer])
+        self.start("native-peer")
+        Trace.install(self.trace, model)
+        x = torch.ones(2, 4)
+        layer.qkv_proj(x)
+        layer.o_proj(x[:, :2])
+        self.assertTrue(torch.equal(self.trace.values["00.attn_in"], x))
+        self.assertTrue(torch.equal(self.trace.values["00.pre_proj"], x[:, :2]))
+
     def test_reduce_modes_and_in_place_snapshots(self):
         for mode in ("baseline", "router32", "reduce32", "both32"):
             with self.subTest(mode=mode):

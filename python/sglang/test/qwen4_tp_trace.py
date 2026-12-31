@@ -151,9 +151,12 @@ class Trace:
                     lambda m, a: self.put("pre_proj", a[0], True)
                 )
             else:
-                layer.self_attention.register_forward_pre_hook(
-                    lambda m, a, kw: self.put("attn_in", kw["hidden_states"]),
-                    with_kwargs=True,
+                # QSA self_attention is a method. Its two projections are modules.
+                layer.qkv_proj.register_forward_pre_hook(
+                    lambda m, a: self.put("attn_in", a[0])
+                )
+                layer.o_proj.register_forward_pre_hook(
+                    lambda m, a: self.put("pre_proj", a[0], True)
                 )
             if hasattr(layer.mlp, "topk"):
                 layer.mlp.gate.register_forward_hook(self.on_gate)
