@@ -8689,11 +8689,13 @@ def run_scheduler_process(
             # Graceful path only: on the exception path the GPU may be wedged
             # and the synchronize() in destroy() could itself hang.
             if scheduler.gracefully_exit:
-                # Captured graphs can hold communicator state: free them first,
-                # while every communicator still exists (a platform may tear
-                # distributed state down in release_host_resources()). Not after
-                # an exception, since freeing synchronizes the device.
                 if not hit_exception:
+                    try:
+                        role_switch.shutdown_mooncake_pd(scheduler)
+                    except Exception:
+                        logger.exception("Failed to shut down Mooncake PD")
+                    # Graphs can retain collective state, so release them before
+                    # host cleanup or distributed communicator teardown.
                     try:
                         scheduler.release_all_cuda_graphs()
                     except Exception:

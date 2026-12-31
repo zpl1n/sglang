@@ -301,6 +301,55 @@ def _current_kv_manager(scheduler: Scheduler):
     return getattr(q, "kv_manager", None) if q is not None else None
 
 
+def shutdown_mooncake_pd(scheduler: Scheduler) -> None:
+    """Retire the final TP2 PD engine on a clean NPU shutdown, never on a flip."""
+    if (
+        not scheduler.server_args.enable_pd_role_switch
+        or scheduler.tp_size != 2
+        or get_device().device != "npu"
+        or get_disagg().disaggregation_transfer_backend != "mooncake"
+        or get_parallel().pp_size != 1
+        or get_parallel().dp_size != 1
+        or not scheduler.disable_radix_cache
+        or scheduler._pd_role_switch_in_progress
+        or scheduler._pd_role_switch_unhealthy
+        or getattr(scheduler, "_pd_registration_handoff", None) is not None
+        or getattr(scheduler, "qwen4_handoff", None) is not None
+    ):
+        return
+
+    from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+        is_pd_only_mooncake_engine,
+        release_pd_mooncake_engine,
+    )
+
+    km = _current_kv_manager(scheduler)
+    updater = getattr(scheduler, "weight_updater", None)
+    if (
+        km is None
+        or km._stopped
+        or km.enable_staging
+        or not is_pd_only_mooncake_engine(km.engine)
+        or getattr(updater, "offload_tags", None)
+        or getattr(updater, "_session", None) is not None
+        or not scheduler.is_fully_idle()
+        or scheduler.request_lists().get(ListKind.PD_HELD)
+    ):
+        return
+
+    # The ordinary teardown is best-effort. Use the handoff drain barrier to
+    # join workers and executors and reject failed or outstanding transfers.
+    # A failed drain or deregistration must leave the shared engine alive.
+    assert_empty(scheduler.request_lists(), PD_KINDS)
+    transport = km.teardown(preserve_registration=True)
+    transport.strict_registration = True
+    transport.close()
+    if transport.registered_regions():
+        raise RuntimeError("Mooncake registrations remain after shutdown")
+    _clear_disaggregation_queues(scheduler)
+    release_pd_mooncake_engine(km.engine)
+
+
 def teardown_disaggregation(scheduler: Scheduler) -> None:
     """Release the current role's disaggregation structures (queues, metadata
     buffers, KV transfer manager) so the other role can be rebuilt."""
@@ -310,27 +359,20 @@ def teardown_disaggregation(scheduler: Scheduler) -> None:
         if getattr(scheduler, "_pd_reuse_enabled", False) is True
         else None
     )
-    mode = scheduler.disaggregation_mode
-    if mode == DisaggregationMode.PREFILL:
-        q = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
-        if q is not None:
-            km = getattr(q, "kv_manager", None)
-            if km is not None:
-                if pending is not None:
-                    pending.detach(km)
-                else:
-                    km.teardown()
-            scheduler.disagg_prefill_bootstrap_queue = None
-    elif mode == DisaggregationMode.DECODE:
-        q = getattr(scheduler, "disagg_decode_prealloc_queue", None)
-        if q is not None:
-            km = getattr(q, "kv_manager", None)
-            if km is not None:
-                if pending is not None:
-                    pending.detach(km)
-                else:
-                    km.teardown()
-            scheduler.disagg_decode_prealloc_queue = None
+    km = _current_kv_manager(scheduler)
+    if km is not None:
+        if pending is not None:
+            pending.detach(km)
+        else:
+            km.teardown()
+    _clear_disaggregation_queues(scheduler)
+
+
+def _clear_disaggregation_queues(scheduler: Scheduler) -> None:
+    if scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
+        scheduler.disagg_prefill_bootstrap_queue = None
+    elif scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+        scheduler.disagg_decode_prealloc_queue = None
         scheduler.disagg_decode_transfer_queue = None
         # clear socket ctx in CommonKVReceiver
         with pd_profile.timed("CommonKVReceiver.close_all_sockets"):

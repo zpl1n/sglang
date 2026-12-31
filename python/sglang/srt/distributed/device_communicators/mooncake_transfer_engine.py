@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, TypeGuard, Union
 
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     KVTransferEngine,
@@ -380,6 +380,39 @@ def init_mooncake_transfer_engine(
 def get_mooncake_transfer_engine() -> Optional[KVTransferEngine]:
     """Return the shared transfer engine if initialized, else None."""
     return _mooncake_transfer_engine
+
+
+def is_pd_only_mooncake_engine(
+    engine: KVTransferEngine,
+) -> TypeGuard[MooncakeTransferEngine]:
+    """Only the classic TE can be retired by its last PD manager."""
+    if (
+        engine is not _mooncake_transfer_engine
+        or type(engine) is not MooncakeTransferEngine
+        or engine.engine is None
+    ):
+        return False
+    disagg = get_disagg()
+    moe = get_exec().moe
+    return not (
+        get_memory().enable_hierarchical_cache
+        or disagg.encoder_only
+        or disagg.language_only
+        or moe.enable_elastic_expert_backup
+        or moe.elastic_ep_backend is not None
+    )
+
+
+def release_pd_mooncake_engine(engine: KVTransferEngine) -> None:
+    """Release the native TE while its NPU runtime is still available."""
+    global _mooncake_transfer_engine
+    if not is_pd_only_mooncake_engine(engine):
+        return
+    # Retired queues can still reference the wrapper until interpreter exit.
+    # Dropping only the module singleton would defer native destruction too.
+    _mooncake_transfer_engine = None
+    engine.engine = None
+    logger.info("Released PD Mooncake transfer engine before NPU shutdown")
 
 
 def _hicache_mooncake_store_uses_rdma() -> bool:

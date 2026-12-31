@@ -16,7 +16,15 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestSchedulerGracefulExit(CustomTestCase):
-    def _run_scheduler_process(self, events, *, loop_error=None, release_error=None):
+    def _run_scheduler_process(
+        self, events, *, loop_error=None, release_error=None, pd_error=None
+    ):
+        def shutdown_pd(instance):
+            self.assertIs(instance, scheduler)
+            events.append("shutdown PD")
+            if pd_error is not None:
+                raise pd_error
+
         def release_graphs():
             if release_error is not None:
                 raise release_error
@@ -48,6 +56,9 @@ class TestSchedulerGracefulExit(CustomTestCase):
                     "abort distributed"
                 ),
             ),
+            patch.object(
+                scheduler_module.role_switch, "shutdown_mooncake_pd", shutdown_pd
+            ),
             patch.object(scheduler_module.psutil, "Process"),
             patch.object(scheduler_module.os, "killpg"),
         ):
@@ -73,6 +84,7 @@ class TestSchedulerGracefulExit(CustomTestCase):
         self.assertEqual(
             events,
             [
+                "shutdown PD",
                 "release graphs",
                 "release host resources",
                 "close custom all-reduce",
@@ -97,6 +109,22 @@ class TestSchedulerGracefulExit(CustomTestCase):
             ],
         )
 
+    def test_a_failed_pd_shutdown_does_not_skip_graphs_or_communicators(self):
+        events = []
+        with self.assertLogs(scheduler_module.logger, "ERROR"):
+            self._run_scheduler_process(events, pd_error=RuntimeError("PD drain"))
+
+        self.assertEqual(
+            events,
+            [
+                "shutdown PD",
+                "release graphs",
+                "release host resources",
+                "close custom all-reduce",
+                "abort distributed",
+            ],
+        )
+
     def test_a_failed_release_does_not_skip_the_teardown(self):
         events = []
         with self.assertLogs(scheduler_module.logger, "ERROR") as logs:
@@ -107,6 +135,7 @@ class TestSchedulerGracefulExit(CustomTestCase):
         self.assertEqual(
             events,
             [
+                "shutdown PD",
                 "release host resources",
                 "close custom all-reduce",
                 "abort distributed",
