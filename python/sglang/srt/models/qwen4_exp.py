@@ -1969,6 +1969,21 @@ class Qwen4ExpLayerExtensionMixin:
         )
 
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
+        if os.getenv("SGLANG_QWEN4_TP_CANONICAL") == "1":
+            from sglang.srt.layers.qwen4_tp_canonical import bind
+            from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
+
+            parallel = get_parallel()
+            if (
+                not _is_npu
+                or quant_config is not None
+                or parallel.attn_dp_size != 1
+                or parallel.attn_cp_size != 1
+                or parallel.moe_ep_size != 1
+                or not cuda_graph_fully_disabled()
+            ):
+                raise ValueError("Canonical TP requires eager NPU BF16 without EP, DP or CP")
+            bind(self, parallel.tp_group, linear_attention)
 
     @contextmanager
     def hc_norms(self, prepared_norm, next_norm):
