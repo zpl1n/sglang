@@ -1,4 +1,4 @@
-"""One eager Qwen4 TP2 layout inside an already initialized TP4 scheduler.
+"""One resident Qwen4 TP2 layout inside an already initialized TP4 scheduler.
 
 The caller owns the TP2 runtime binding and the exclusive weight transaction.
 Build once while preparing the binding, then transfer *all* parameters before
@@ -74,7 +74,7 @@ def _prompt_batch(runner, ids, max_new_tokens):
     return batch
 
 
-def _forward(runner, batch):
+def _forward(runner, batch, *, decode_replays=None):
     from sglang.srt.managers.scheduler_components.post_capture_transient import (
         _prepare_launch,
     )
@@ -91,7 +91,29 @@ def _forward(runner, batch):
         batch, runner, return_hidden_states_before_norm=False
     )
     output = runner.forward(forward_batch)
+    if decode_replays is not None:
+        # ModelRunner._forward_raw sets this on the path that actually
+        # executed the captured Decode graph, not from the configured flags.
+        decode_replays.append(output.can_run_graph)
     return runner.sample(output.logits_output, forward_batch)
+
+
+def _decode_backend(runner, group):
+    graph = runner.decode_cuda_graph_runner
+    backend = getattr(graph, "backend", None)
+    if (
+        graph is None
+        or graph is runner.eager_runner
+        or graph.model_runner is not runner
+        or 1 not in graph.capture_bs
+        or backend is None
+        or backend._tp_group is not group
+        or backend._pool is None
+    ):
+        raise RuntimeError(
+            "Missing dedicated Qwen4 NPU Decode graph for batch size one"
+        )
+    return backend
 
 
 class _TP2Runner:
@@ -107,6 +129,30 @@ class _TP2Runner:
     @property
     def model(self):
         return self._runner.model
+
+    @torch.no_grad()
+    def capture_decode(self, primary):
+        """Capture once with real weights on the TP2 HCCL group and a private pool."""
+        from sglang.srt.distributed.device_communicators import pynccl_allocator
+        from sglang.srt.runtime_context import get_context, get_parallel
+
+        if get_context() is not self._context or get_parallel().tp_size != 2:
+            raise RuntimeError("Expected TP2 binding during graph capture")
+        runner = self._runner
+        if runner.decode_cuda_graph_runner is not None:
+            raise RuntimeError("TP2 Decode graph was already initialized")
+        parent = primary.decode_cuda_graph_runner.backend
+        # The NPU backend keeps an instance-local pool but also publishes its
+        # handle to the process-global allocator during capture.
+        saved = pynccl_allocator._graph_pool_id
+        try:
+            with runner.model_context():
+                runner.init_cuda_graphs()
+                child = _decode_backend(runner, get_parallel().tp_group)
+                if child._pool == parent._pool or child._tp_group is parent._tp_group:
+                    raise RuntimeError("TP2 must own its NPU graph pool and HCCL group")
+        finally:
+            pynccl_allocator.set_graph_pool_id(saved)
 
     @torch.inference_mode()
     def generate(self, ids, max_new_tokens=4) -> list[int]:
@@ -166,7 +212,10 @@ def build_tp2_runner(scheduler, binding):
         install_model_execution_configs,
     )
 
+    from .qwen4_tp_context import _graph_requested
+
     primary = scheduler.tp_worker.model_runner
+    graph = _graph_requested()
     if (
         get_context() is not binding.context
         or get_parallel().tp_size != 2
@@ -179,11 +228,9 @@ def build_tp2_runner(scheduler, binding):
         or get_model().weight_cache_mode != "off"
         or get_model().is_startup_weight_load_overlap
         or not get_memory().disable_radix_cache
-        or not cuda_graph_fully_disabled()
+        or (not graph and not cuda_graph_fully_disabled())
     ):
-        raise ValueError(
-            "TP2 requires eager dummy loading without weight or prefix caching"
-        )
+        raise ValueError("TP2 requires dummy loading without weight or prefix caching")
 
     args = binding.server_args
     config = ModelConfig.from_server_args(args)
@@ -208,8 +255,10 @@ def build_tp2_runner(scheduler, binding):
             _restore_static_buffers(primary.model, runner.model)
             runner.alloc_memory_pool()
             runner.init_attention_backends()
-            # Even with both graph phases disabled this installs eager_runner.
-            runner.init_cuda_graphs()
+            # Do not warm up or capture a graph on randomized dummy weights.
+            # The first verified TP4 -> TP2 transfer initializes both runners.
+            if not graph:
+                runner.init_cuda_graphs()
         finally:
             # Unlike most runner resources this singleton is process-wide.
             set_offloader(primary.offloader)

@@ -17,6 +17,8 @@ from typing import Any
 
 import torch
 
+from .qwen4_tp_context import _graph_requested
+
 
 def _build(scheduler):
     from .qwen4_tp_context import build_tp2_context
@@ -121,6 +123,13 @@ def _check_request(manager, parallel, params):
     ):
         raise RuntimeError("Drain requests and finish weight updates before switching")
     action = params.get("action")
+    if _graph_requested():
+        if action == "roundtrip":
+            raise ValueError("Decode graphs require the paired PD driver")
+        if action == "prepare":
+            from .qwen4_tp_runner import _decode_backend
+
+            _decode_backend(runner, parallel.tp_group)
     if action == "prepare" and set(params) == {"action"}:
         return None
     if action in ("pd", "pd_online"):
@@ -241,7 +250,7 @@ class InplaceTP:
                 and getattr(self.binding, "exchange_group", None) is not None
             ):
                 raise ValueError("Strided subgroups require the paired PD driver")
-            return self.tp2 is not None
+            return self.tp2 is not None, _graph_requested()
 
         readiness = _phase("preflight", validate, gather)
         if any(r["result"] != readiness[0]["result"] for r in readiness):
@@ -337,13 +346,28 @@ class InplaceTP:
             _sync()
             return stats
 
+        def capture():
+            # All TP4 ranks schedule their own TP2 capture in the same phase.
+            # The outer vote uses the original TP4 group after leaving activate().
+            with self.binding.activate():
+                self.tp2.capture_decode(primary)
+                _sync()
+
         def rendezvous():
             # Both TP groups must commit before the first request. Match the
             # prompt and version as well, even across independent Engines.
             if rank != 0:
                 return
             record = json.dumps(
-                [seq, kind, version, target, self.strided is not None, ids]
+                [
+                    seq,
+                    kind,
+                    version,
+                    target,
+                    self.strided is not None,
+                    _graph_requested(),
+                    ids,
+                ]
             ).encode()
             key = hashlib.sha256(record).hexdigest()
             (root / f"ready-{slot}-{seq}-{key}").touch(exist_ok=False)
@@ -397,6 +421,9 @@ class InplaceTP:
                 _phase("weights", transfer, gather) if seq and kind != "serve" else []
             )
             scheduler.feed_watchdog()
+            if seq == 1 and _graph_requested():
+                _phase("capture_tp2", capture, gather)
+                scheduler.feed_watchdog()
             _phase("commit", rendezvous, gather)
             response = _phase("pd", serve, gather) if kind != "switch" else []
             if verify:

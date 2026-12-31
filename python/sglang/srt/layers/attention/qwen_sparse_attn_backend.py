@@ -1376,7 +1376,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             # [NPU QSA block path] Replay fallback updated the page table and lengths.
             # Use them to refresh GBSA and indexer inputs.
             indexer = metadata.indexer_metadata
-            metadata.npu_attention.per_query_gbsa_metadata.refresh_graph(
+            metadata.npu_attention.refresh_gbsa_graph(
                 indexer.sequence_lengths
             )
             indexer.npu_qsa.refresh_graph(indexer)
@@ -1478,7 +1478,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if _is_npu and indexer.npu_qsa is not None:
             # [NPU QSA block path] Device fast path updated the page table and lengths.
             # Use them to refresh GBSA and indexer inputs.
-            metadata.npu_attention.per_query_gbsa_metadata.refresh_graph(
+            metadata.npu_attention.refresh_gbsa_graph(
                 indexer.sequence_lengths
             )
             indexer.npu_qsa.refresh_graph(indexer)

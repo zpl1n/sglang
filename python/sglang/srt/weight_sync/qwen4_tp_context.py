@@ -30,6 +30,10 @@ def _partitions():
     return _STRIDED if os.getenv("SGLANG_QWEN4_PD_STRIDED") == "1" else _PARTITIONS
 
 
+def _graph_requested():
+    return os.environ.get("SGLANG_QWEN4_PD_GRAPH") == "1"
+
+
 def _tp2_args(primary):
     import msgspec
 
@@ -46,6 +50,7 @@ def _tp2_args(primary):
     # (for the published bags). Never share the TP4 ModelConfig memo.
     if not getattr(primary, "_resolution_finished", False):
         raise ValueError("Expected a resolved TP4 configuration")
+    graph = _graph_requested()
     changes = dict(
         tp_size=2,
         load_format="dummy",
@@ -57,16 +62,20 @@ def _tp2_args(primary):
         enable_two_batch_overlap=False,
         enable_single_batch_overlap=False,
         enable_memory_saver=False,
-        enable_return_routed_experts=False,
+        enable_return_routed_experts=graph and primary.enable_return_routed_experts,
         enable_pd_role_switch=False,
         disaggregation_mode="null",
         enable_torch_compile=False,
         disable_prefill_cuda_graph=True,
-        disable_decode_cuda_graph=True,
-        disable_cuda_graph=True,
+        disable_decode_cuda_graph=not graph,
+        disable_cuda_graph=not graph,
         cuda_graph_config=CudaGraphConfig(
             prefill=PhaseConfig(backend=Backend.DISABLED),
-            decode=PhaseConfig(backend=Backend.DISABLED),
+            decode=(
+                PhaseConfig(backend=Backend.FULL, max_bs=1, bs=[1])
+                if graph
+                else PhaseConfig(backend=Backend.DISABLED)
+            ),
         ),
         max_running_requests=1,
         context_length=4096,

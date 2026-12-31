@@ -428,7 +428,10 @@ def build_indexer_and_attention_metadata(
             )
         stable_decode = mode.is_decode()
         if stable_decode and indexer_metadata.is_cuda_graph:
-            raise ValueError("SGLANG_NPU_QSA_BATCH_INVARIANT requires eager decode")
+            if indexer_metadata.graph_compressed_page_table is None:
+                raise RuntimeError("Batch-invariant replay requires static page table")
+            if visible.numel() != pages.shape[0]:
+                raise RuntimeError("Expected a fixed page-table row for each query")
     npu_qsa = NPUQSAIndexerMetadata(indexer_metadata.is_cuda_graph, mode, spec_info)
     if use_per_request_prefill:
         sizes = batch.extend_seq_lens_cpu
@@ -636,6 +639,17 @@ class NPUQSAAttentionMetadata:
                             None,
                         )
                     )
+
+    def refresh_gbsa_graph(self, visible):
+        if self.per_query_gbsa_metadata is not None:
+            self.per_query_gbsa_metadata.refresh_graph(visible)
+            return
+        if len(self.prefill) != visible.numel() or not self.prefill:
+            raise RuntimeError("Missing graph buffers for stable GBSA rows")
+        for row, _, _, meta in self.prefill:
+            if meta is None or row.stop - row.start != 1:
+                raise RuntimeError("Expected captured per-query GBSA metadata")
+            meta.refresh_graph(visible[row])
 
     def prepare_per_query(self, cu_q, pages, heads, profile, *, stable_decode=False):
         """Use each query's own page table, including every verify token."""

@@ -17,7 +17,7 @@ import torch
 from ..disaggregation.qwen4_handoff import _digest, _publish
 from ..disaggregation.qwen4_state import export_qwen4_state, import_qwen4_state
 from ..disaggregation.qwen4_transfer import Qwen4Transfer
-from .qwen4_tp_context import _partitions
+from .qwen4_tp_context import _graph_requested, _partitions
 from .qwen4_tp_runner import _forward, _prompt_batch
 
 _TIMEOUT_S = 180.0
@@ -40,6 +40,13 @@ def make_transport(root: Path, slot: str, rank: int, gpu_id: int) -> Qwen4Transf
     _check_root(root, rank)
     pair, local = divmod(rank, 2)
     return Qwen4Transfer(root / f"pair-{pair}", slot, local, gpu_id)
+
+
+def _graph_hits(replays, steps):
+    hits = sum(value is True for value in replays)
+    if _graph_requested() and hits != steps:
+        raise RuntimeError(f"Decode graph fallback: replayed {hits}/{steps} steps")
+    return hits
 
 
 def _locations(runner, batch):
@@ -182,6 +189,7 @@ def run_pd(
             finally:
                 _agree(parallel, vote)
 
+            decode_replays = []
             if prefill:
                 first = _forward(runner, batch).item()
                 state = export_qwen4_state(*_locations(runner, batch))
@@ -196,7 +204,7 @@ def run_pd(
                 for _ in range(1, budget):
                     batch.input_ids = next_ids.to(torch.int64)
                     batch.prepare_for_decode()
-                    next_ids = _forward(runner, batch)
+                    next_ids = _forward(runner, batch, decode_replays=decode_replays)
                     tokens.append(next_ids.item())
             return dict(
                 role="prefill" if prefill else "decode",
@@ -205,6 +213,7 @@ def run_pd(
                 transfer_ms=meta["transfer_ms"],
                 prefill_steps=int(prefill),
                 decode_steps=0 if prefill else budget - 1,
+                graph_steps=_graph_hits(decode_replays, 0 if prefill else budget - 1),
                 checksum_verified=not prefill and bool(meta.get("sha256")),
             )
         except Exception:
